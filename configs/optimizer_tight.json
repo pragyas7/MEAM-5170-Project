@@ -1,8 +1,8 @@
 {
-  "v_max": 0.4,
+  "v_max": 0.45,
   "w_max": 0.45,
-  "min_turn_radius": 0.9,
-  "max_push_force": 4.0,
+  "min_turn_radius": 0.05,
+  "max_push_force": 6.5,
   "horizon_n": 25,
   "timeout_s": 2.0,
   "goal_pos_tol": 0.22,

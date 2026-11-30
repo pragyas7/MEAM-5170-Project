@@ -1,0 +1,18 @@
+{
+  "model": "mlx-community/Qwen2.5-3B-Instruct-4bit",
+  "data_path": "data/out/train_A.sft.jsonl",
+  "work_dir": "data/out/mlx_sft_A",
+  "output_dir": "runs/mlx_sft_A",
+  "num_layers": 16,
+  "batch_size": 1,
+  "grad_accum": 4,
+  "iters": 250,
+  "learning_rate": 0.0001,
+  "max_length": 1536,
+  "steps_per_report": 25,
+  "steps_per_eval": 125,
+  "save_every": 125,
+  "val_batches": 10,
+  "grad_checkpoint": true,
+  "seed": 0
+}

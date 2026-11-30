@@ -12,6 +12,8 @@ from env.models import Layout
 from env.serialize import scene_text
 from opt.config import OptimizerConfig
 
+SYSTEM_PROMPT = "You output only JSON action lists."
+
 FEW_SHOT = """
 Example 1
 Scene:

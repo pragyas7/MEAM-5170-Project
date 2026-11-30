@@ -17,7 +17,7 @@ from env.models import Layout
 from env.serialize import scene_text
 from opt.checker import check_plan
 from opt.config import OptimizerConfig
-from planner.prompt import build_prompt
+from planner.prompt import SYSTEM_PROMPT, build_prompt
 from planner.schema import DoneAction, NavigateAction, PushAction, plan_to_json
 from planner.symbolic import direct_plan, symbolic_plan
 
@@ -30,6 +30,8 @@ def generate(
     candidates: int = 4,
     config: OptimizerConfig | None = None,
     seed: int = 0,
+    all_feasible_sft: bool = False,
+    progress_every: int = 25,
 ) -> dict:
     config = config or OptimizerConfig(polish=False)
     out_path = Path(out_path)
@@ -40,9 +42,13 @@ def generate(
     layouts = load_split(split, n)
     n_records = 0
     n_success = 0
+    n_sft = 0
+    n_dpo = 0
+    n_feasible_layouts = 0
     with out_path.open("w") as raw, sft_path.open("w") as sft, dpo_path.open("w") as dpo:
         for index, layout in enumerate(layouts):
             plans = _candidates(layout, rng, candidates)
+            prompt = build_prompt(layout, config)
             labeled = []
             for plan in plans:
                 result = check_plan(layout, plan, config, store_trajectories=False)
@@ -54,6 +60,7 @@ def generate(
                     "scene_text": scene_text(layout),
                     "goal": layout.goal.text(),
                     "plan": result.plan,
+                    "plan_json": plan_to_json(plan),
                     "success": result.success,
                     "failure_reason": result.failure_reason,
                     "failed_step": result.failed_step,
@@ -62,47 +69,63 @@ def generate(
                     "message": result.message,
                     "optimizer": config.model_dump(),
                 }
-                raw.write(json.dumps(record) + "\n")
+                raw.write(json.dumps({k: v for k, v in record.items() if k != "plan_json"}) + "\n")
                 n_records += 1
                 labeled.append(record)
                 if result.success:
                     n_success += 1
-                    prompt = build_prompt(layout, config)
-                    completion = plan_to_json(plan)
+            good = [r for r in labeled if r["success"]]
+            bad = [r for r in labeled if not r["success"]]
+            if good:
+                n_feasible_layouts += 1
+                sft_picks = good if all_feasible_sft else [min(good, key=lambda r: r["cost"])]
+                for pick in sft_picks:
+                    completion = pick["plan_json"]
                     sft.write(
                         json.dumps(
                             {
                                 "messages": [
+                                    {"role": "system", "content": SYSTEM_PROMPT},
                                     {"role": "user", "content": prompt},
                                     {"role": "assistant", "content": completion},
                                 ],
                                 "prompt": prompt,
                                 "completion": completion,
                                 "seed": layout.seed,
-                                "cost": result.total_cost,
+                                "cost": pick["cost"],
                             }
                         )
                         + "\n"
                     )
-            good = [r for r in labeled if r["success"]]
-            bad = [r for r in labeled if not r["success"]]
+                    n_sft += 1
             if good and bad:
                 chosen = min(good, key=lambda r: r["cost"])
                 rejected = bad[0]
                 dpo.write(
                     json.dumps(
                         {
-                            "prompt": build_prompt(layout, config),
-                            "chosen": json.dumps(chosen["plan"]),
-                            "rejected": json.dumps(rejected["plan"]),
+                            "prompt": prompt,
+                            "chosen": chosen["plan_json"],
+                            "rejected": rejected["plan_json"],
                             "seed": layout.seed,
+                            "rejected_reason": rejected["failure_reason"],
                         }
                     )
                     + "\n"
                 )
+                n_dpo += 1
+            if progress_every and (index + 1) % progress_every == 0:
+                print(
+                    f"[generate:{split}] {index + 1}/{n} layouts "
+                    f"(feasible={n_feasible_layouts}, sft={n_sft}, dpo={n_dpo})",
+                    flush=True,
+                )
     summary = {
         "records": n_records,
         "successes": n_success,
+        "feasible_layouts": n_feasible_layouts,
+        "sft_examples": n_sft,
+        "dpo_pairs": n_dpo,
         "layouts": n,
         "out": str(out_path),
         "sft": str(sft_path),

@@ -14,6 +14,9 @@ import os
 import urllib.request
 
 
+from planner.prompt import SYSTEM_PROMPT
+
+
 class LLMError(RuntimeError):
     pass
 
@@ -39,7 +42,7 @@ class OpenAICompatible:
                 "model": self.model,
                 "temperature": temperature,
                 "messages": [
-                    {"role": "system", "content": "You output only JSON action lists."},
+                    {"role": "system", "content": SYSTEM_PROMPT},
                     {"role": "user", "content": prompt},
                 ],
             }
@@ -62,12 +65,35 @@ class HuggingFaceBackend:
     """Local causal LM. Optional adapter_path is a LoRA checkpoint."""
 
     def __init__(self, model_name: str, adapter_path: str | None = None, max_new_tokens: int = 400):
-        from transformers import AutoModelForCausalLM, AutoTokenizer
+        try:
+            import torch
+            from transformers import AutoModelForCausalLM, AutoTokenizer
+        except ImportError as exc:
+            raise LLMError(
+                f"Hugging Face backend requires train extras ({exc}). Install with: pip install -e '.[train]'"
+            ) from exc
 
+        if not torch.cuda.is_available() and not os.environ.get("TGL_ALLOW_CPU_HF"):
+            raise LLMError(
+                "Hugging Face 7B inference requires CUDA (set TGL_ALLOW_CPU_HF=1 to force CPU)."
+            )
+
+        self.model_name = model_name
+        self.adapter_path = adapter_path
         self.tokenizer = AutoTokenizer.from_pretrained(adapter_path or model_name)
-        self.model = AutoModelForCausalLM.from_pretrained(model_name, device_map="auto")
+        if self.tokenizer.pad_token is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
+        dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+        self.model = AutoModelForCausalLM.from_pretrained(
+            model_name,
+            torch_dtype=dtype,
+            device_map="auto" if torch.cuda.is_available() else None,
+        )
         if adapter_path:
-            from peft import PeftModel
+            try:
+                from peft import PeftModel
+            except ImportError as exc:
+                raise LLMError(f"peft is required to load adapter {adapter_path} ({exc})") from exc
 
             self.model = PeftModel.from_pretrained(self.model, adapter_path)
         self.model.eval()
@@ -77,7 +103,7 @@ class HuggingFaceBackend:
         import torch
 
         messages = [
-            {"role": "system", "content": "You output only JSON action lists."},
+            {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": prompt},
         ]
         if hasattr(self.tokenizer, "apply_chat_template"):
@@ -97,6 +123,45 @@ class HuggingFaceBackend:
         return self.tokenizer.decode(new_tokens, skip_special_tokens=True)
 
 
+class MLXBackend:
+    """Local Apple Silicon (Metal) causal LM via mlx-lm, with optional LoRA adapter."""
+
+    def __init__(self, model_name: str, adapter_path: str | None = None, max_new_tokens: int = 320):
+        try:
+            from mlx_lm import load
+        except ImportError as exc:
+            raise LLMError(
+                f"MLX backend requires mlx-lm ({exc}). Install on Apple Silicon with: uv pip install mlx-lm"
+            ) from exc
+
+        self.model_name = model_name
+        self.adapter_path = adapter_path
+        self.model, self.tokenizer = load(model_name, adapter_path=adapter_path)
+        self.max_new_tokens = max_new_tokens
+
+    def complete(self, prompt: str, temperature: float = 0.0) -> str:
+        from mlx_lm import generate
+        from mlx_lm.sample_utils import make_sampler
+
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ]
+        if hasattr(self.tokenizer, "apply_chat_template"):
+            text = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        else:
+            text = prompt
+        sampler = make_sampler(temp=max(0.0, float(temperature)))
+        return generate(
+            self.model,
+            self.tokenizer,
+            prompt=text,
+            max_tokens=self.max_new_tokens,
+            sampler=sampler,
+            verbose=False,
+        )
+
+
 def build_client(backend: str = "auto", model: str | None = None, adapter: str | None = None):
     """Return a client, or raise LLMError if the requested backend is unavailable."""
     choice = backend
@@ -108,7 +173,7 @@ def build_client(backend: str = "auto", model: str | None = None, adapter: str |
         else:
             raise LLMError(
                 "No LLM is configured. Set OPENAI_API_KEY (and optionally OPENAI_BASE_URL, "
-                "OPENAI_MODEL) or pass --model for a local Hugging Face checkpoint. "
+                "OPENAI_MODEL) or pass --model for a local Hugging Face / MLX checkpoint. "
                 "The classical planners naive, repair, and oracle do not need a model."
             )
     if choice in ("openai", "api"):
@@ -118,4 +183,9 @@ def build_client(backend: str = "auto", model: str | None = None, adapter: str |
         if not name:
             raise LLMError("Hugging Face backend requires a model name")
         return HuggingFaceBackend(name, adapter_path=adapter)
+    if choice == "mlx":
+        name = model or os.environ.get("TGL_MLX_MODEL")
+        if not name:
+            raise LLMError("MLX backend requires a model name")
+        return MLXBackend(name, adapter_path=adapter)
     raise LLMError(f"unknown LLM backend {backend!r}")

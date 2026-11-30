@@ -1,8 +1,17 @@
 {
   "name": "E3",
   "split": "test_id",
-  "n": 20,
-  "planners": ["oracle", "repair"],
+  "n": 30,
+  "planners": [
+    "naive",
+    "repair",
+    "oracle",
+    "llm",
+    "llm_repair",
+    "tuned_A",
+    "tuned_B"
+  ],
+  "model": "Qwen/Qwen2.5-7B-Instruct",
   "K": 3,
   "output_dir": "results/e3",
   "optimizer_configs": {

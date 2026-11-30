@@ -43,7 +43,7 @@ def time_parameterize(
         return None
     cruise = max(min(0.15, v_max), min(0.8 * v_max, v_max))
     if min_turn_radius > 1e-4:
-        expanded = _fillet(points, min_turn_radius)
+        expanded = _plan_filleted_pieces(points, start_theta, final_theta, min_turn_radius)
         if expanded is None:
             return None
         return _sample_filleted(
@@ -51,7 +51,7 @@ def time_parameterize(
             start_theta,
             v_max=v_max,
             w_max=w_max,
-            cruise=min(cruise, w_max * min_turn_radius),
+            cruise=cruise,
             final_theta=final_theta,
             sample_dt=sample_dt,
             min_turn_radius=min_turn_radius,
@@ -233,6 +233,178 @@ def _controls_from_states(samples, *, v_min, v_max, w_max) -> list[tuple]:
     return out
 
 
+def _plan_filleted_pieces(
+    points: list[tuple[float, float]],
+    start_theta: float,
+    final_theta: float | None,
+    radius: float,
+) -> list[tuple] | None:
+    """Build C1 line/arc pieces honoring `start_theta`, optional `final_theta`, and `radius`."""
+    pts = [np.asarray(p, dtype=float) for p in points]
+    cleaned = [pts[0]]
+    for p in pts[1:]:
+        if float(np.linalg.norm(p - cleaned[-1])) > 1e-3:
+            cleaned.append(p)
+    pts = cleaned
+    if len(pts) < 2:
+        return [("line", pts[0], pts[0])]
+    # Grid A* prepends/appends the continuous start/goal right next to their
+    # grid cell centers (<= 0.07 m away), which creates microscopic stubs that
+    # cannot host a turning arc. Drop tiny endpoint stubs before filleting.
+    stub = max(0.12, 1.05 * radius)
+    while len(pts) > 2 and float(np.linalg.norm(pts[1] - pts[0])) < stub:
+        pts.pop(1)
+    while len(pts) > 2 and float(np.linalg.norm(pts[-1] - pts[-2])) < stub:
+        pts.pop(-2)
+    if len(pts) == 2 and final_theta is not None:
+        return _dubins_csc(pts[0], start_theta, pts[1], final_theta, radius)
+
+    pieces: list[tuple] = []
+    # Align start_theta onto the first segment with a circular arc when needed.
+    first_heading = math.atan2(float(pts[1][1] - pts[0][1]), float(pts[1][0] - pts[0][0]))
+    if abs(wrap_angle(first_heading - start_theta)) > 0.12:
+        entry = _entry_arc_to_point(pts[0], start_theta, pts[1], radius)
+        while entry is None and len(pts) > 2:
+            pts.pop(1)
+            entry = _entry_arc_to_point(pts[0], start_theta, pts[1], radius)
+        if entry is None:
+            return None
+        entry_arc, tangent_pt = entry
+        if entry_arc is not None:
+            pieces.append(entry_arc)
+        pts = [tangent_pt, *pts[1:]]
+
+    if final_theta is None:
+        body = _fillet([tuple(p) for p in pts], radius)
+        if body is None:
+            return None
+        pieces.extend(body)
+        return pieces
+
+    # Multi-segment path with a constrained arrival heading: fillet up to the
+    # penultimate waypoint, then connect the final leg with Dubins CSC.
+    if len(pts) == 2:
+        arr_th = math.atan2(float(pts[1][1] - pts[0][1]), float(pts[1][0] - pts[0][0]))
+        if abs(wrap_angle(final_theta - arr_th)) <= 0.15:
+            pieces.append(("line", pts[0], pts[1]))
+            return pieces
+        end_pieces = _dubins_csc(pts[0], arr_th, pts[1], final_theta, radius)
+        if end_pieces is None:
+            return None
+        pieces.extend(end_pieces)
+        return pieces
+
+    prefix = _fillet([tuple(p) for p in pts[:-1]], radius)
+    if prefix is None:
+        return None
+    pieces.extend(prefix)
+    last_pt, arr_th = _pieces_end(pieces, start_theta)
+    end_pieces = _dubins_csc(last_pt, arr_th, pts[-1], final_theta, radius)
+    if end_pieces is None:
+        return None
+    pieces.extend(end_pieces)
+    return pieces
+
+
+def _arc_sweep(a0: float, a1: float, side: float) -> float:
+    if side > 0:
+        sweep = (a1 - a0) % (2.0 * math.pi)
+        return 0.0 if sweep < 1e-6 or abs(sweep - 2.0 * math.pi) < 1e-6 else sweep
+    sweep = (a0 - a1) % (2.0 * math.pi)
+    return 0.0 if sweep < 1e-6 or abs(sweep - 2.0 * math.pi) < 1e-6 else -sweep
+
+
+def _entry_arc_to_point(
+    p0: np.ndarray,
+    th0: float,
+    target: np.ndarray,
+    radius: float,
+) -> tuple[tuple | None, np.ndarray] | None:
+    """Turn from `(p0, th0)` on a circle of `radius` until tangent to `target`."""
+    best = None
+    for side in (1.0, -1.0):
+        center = np.array([p0[0] - side * radius * math.sin(th0), p0[1] + side * radius * math.cos(th0)])
+        v = target - center
+        dist = float(np.linalg.norm(v))
+        if dist < radius + 1e-4:
+            continue
+        phi = math.atan2(float(v[1]), float(v[0]))
+        psi = phi + side * math.asin(min(1.0, radius / dist))
+        a0 = th0 - side * (math.pi / 2.0)
+        a1 = psi - side * (math.pi / 2.0)
+        sweep = _arc_sweep(a0, a1, side)
+        tangent_pt = center + radius * np.array([math.cos(a1), math.sin(a1)])
+        line_len = math.sqrt(max(0.0, dist * dist - radius * radius))
+        total = abs(sweep) * radius + line_len
+        arc = None if abs(sweep) < 1e-5 else ("arc", center, radius, a0, sweep, side)
+        if best is None or total < best[0]:
+            best = (total, arc, tangent_pt)
+    if best is None:
+        return None
+    return best[1], best[2]
+
+
+def _dubins_csc(
+    p0: np.ndarray,
+    th0: float,
+    p1: np.ndarray,
+    th1: float,
+    radius: float,
+) -> list[tuple] | None:
+    """Shortest Dubins CSC (LSL, RSR, LSR, RSL) path of turning radius `radius`."""
+    best: tuple[float, list[tuple]] | None = None
+    for s0 in (1.0, -1.0):
+        c0 = np.array([p0[0] - s0 * radius * math.sin(th0), p0[1] + s0 * radius * math.cos(th0)])
+        a0s = th0 - s0 * (math.pi / 2.0)
+        for s1 in (1.0, -1.0):
+            c1 = np.array([p1[0] - s1 * radius * math.sin(th1), p1[1] + s1 * radius * math.cos(th1)])
+            a1e = th1 - s1 * (math.pi / 2.0)
+            v = c1 - c0
+            dist = float(np.linalg.norm(v))
+            phi = math.atan2(float(v[1]), float(v[0]))
+            if s0 == s1:
+                psi = phi
+                line_len = dist
+            else:
+                if dist < 2.0 * radius - 1e-6:
+                    continue
+                ratio = min(1.0, (2.0 * radius) / max(dist, 1e-9))
+                psi = phi + s0 * math.asin(ratio)
+                line_len = math.sqrt(max(0.0, dist * dist - 4.0 * radius * radius))
+            a0e = psi - s0 * (math.pi / 2.0)
+            a1s = psi - s1 * (math.pi / 2.0)
+            sw0 = _arc_sweep(a0s, a0e, s0)
+            sw1 = _arc_sweep(a1s, a1e, s1)
+            t0 = c0 + radius * np.array([math.cos(a0e), math.sin(a0e)])
+            t1 = c1 + radius * np.array([math.cos(a1s), math.sin(a1s)])
+            total = (abs(sw0) + abs(sw1)) * radius + line_len
+            pieces: list[tuple] = []
+            if abs(sw0) > 1e-5:
+                pieces.append(("arc", c0, radius, a0s, sw0, s0))
+            if line_len > 1e-4:
+                pieces.append(("line", t0, t1))
+            if abs(sw1) > 1e-5:
+                pieces.append(("arc", c1, radius, a1s, sw1, s1))
+            if not pieces:
+                pieces.append(("line", p0, p1))
+            if best is None or total < best[0]:
+                best = (total, pieces)
+    return None if best is None else best[1]
+
+
+def _pieces_end(pieces: list[tuple], fallback_th: float) -> tuple[np.ndarray, float]:
+    last = pieces[-1]
+    if last[0] == "line":
+        _, a, b = last
+        th = math.atan2(float(b[1] - a[1]), float(b[0] - a[0])) if float(np.linalg.norm(b - a)) > 1e-6 else fallback_th
+        return b, th
+    _, center, radius, a0, sweep, side = last
+    a1 = a0 + sweep
+    pt = center + radius * np.array([math.cos(a1), math.sin(a1)])
+    th = wrap_angle(a1 + side * (math.pi / 2.0))
+    return pt, th
+
+
 def _fillet(points: list[tuple[float, float]], radius: float) -> list[tuple] | None:
     """Replace corners with arcs.
 
@@ -303,10 +475,9 @@ def _sample_filleted(
     sample_dt,
     min_turn_radius,
 ) -> dict | None:
-    speed = min(v_max, cruise)
-    if min_turn_radius > 1e-6:
-        speed = min(speed, w_max * min_turn_radius)
-    if speed <= 1e-4:
+    line_speed = min(v_max, cruise)
+    arc_speed = min(line_speed, w_max * min_turn_radius) if min_turn_radius > 1e-6 else line_speed
+    if line_speed <= 1e-4 or arc_speed <= 1e-4:
         return None
     samples = []
     t = 0.0
@@ -326,7 +497,7 @@ def _sample_filleted(
             # which a positive turning radius forbids.
             if abs(dth) > 0.15:
                 return None
-            duration = dist / speed
+            duration = dist / line_speed
             n = max(1, int(math.ceil(duration / sample_dt)))
             for i in range(1, n + 1):
                 u = i / n
@@ -336,7 +507,7 @@ def _sample_filleted(
                         float(a[0] + u * (b[0] - a[0])),
                         float(a[1] + u * (b[1] - a[1])),
                         heading,
-                        speed,
+                        line_speed,
                         0.0,
                     )
                 )
@@ -345,7 +516,7 @@ def _sample_filleted(
         else:
             _, center, radius, a0, sweep, side = piece
             arc_len = abs(sweep) * radius
-            duration = arc_len / speed
+            duration = arc_len / arc_speed
             omega = (sweep / duration) if duration > 1e-8 else 0.0
             if abs(omega) > w_max + 1e-3:
                 return None
@@ -361,7 +532,7 @@ def _sample_filleted(
                         float(center[0] + radius * math.cos(ang)),
                         float(center[1] + radius * math.sin(ang)),
                         heading,
-                        speed,
+                        arc_speed,
                         omega,
                     )
                 )

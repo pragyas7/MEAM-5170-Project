@@ -24,8 +24,11 @@ def main() -> None:
     parser.add_argument("--out", default=str(ROOT / "data" / "out" / "train.jsonl"))
     parser.add_argument("--optimizer", default=str(ROOT / "configs" / "optimizer_default.json"))
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--no-polish", action="store_true", help="skip IPOPT polish (same feasibility, much faster)")
     args = parser.parse_args()
     config = load_config(args.optimizer)
+    if args.no_polish:
+        config = config.model_copy(update={"polish": False})
     summary = generate(
         args.split,
         args.n,

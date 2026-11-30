@@ -57,16 +57,19 @@ pip install -e '.[train]'
 .venv/bin/python scripts/run_experiment.py configs/e2_test_ood.json --compare results/e1/metrics.json
 .venv/bin/python scripts/run_experiment.py configs/e3_shift.json
 
-# Label training layouts. Writes data/out/train.jsonl, .sft.jsonl, and .dpo.jsonl.
-.venv/bin/python scripts/generate_data.py --split train --n 20 --candidates 4
+# Label training layouts. Writes data/out/train_A.{jsonl,sft.jsonl,dpo.jsonl} and train_B.*.
+.venv/bin/python scripts/generate_data.py --split train --n 400 --candidates 5 --no-polish --optimizer configs/optimizer_default.json --out data/out/train_A.jsonl
+.venv/bin/python scripts/generate_data.py --split train --n 500 --candidates 5 --no-polish --optimizer configs/optimizer_tight.json --out data/out/train_B.jsonl
 
 # Poster frame and GIF for one layout.
 .venv/bin/python scripts/render_demo.py --fixture push
 
 # Fine-tune. Dry-run works here; the real fit is CUDA, under 2 hours at the default config.
-.venv/bin/python train/sft_lora.py --config configs/sft_lora.json --data data/examples/sft_tiny.jsonl --dry-run
-.venv/bin/python train/dpo_lora.py --config configs/dpo_lora.json --data data/examples/dpo_tiny.jsonl --dry-run
-python train/sft_lora.py --config configs/sft_lora.json
+# See GPU_RUNBOOK.md or scripts/run_gpu_pipeline.sh for the full GPU phase.
+.venv/bin/python train/sft_lora.py --config configs/sft_lora.json --dry-run
+.venv/bin/python train/sft_lora.py --config configs/sft_lora_B.json --dry-run
+.venv/bin/python train/dpo_lora.py --config configs/dpo_lora.json --dry-run
+bash scripts/run_gpu_pipeline.sh
 ```
 
 Zero-shot LLM, once a key is exported:

@@ -1,0 +1,26 @@
+{
+  "name": "E3-MLX",
+  "split": "test_id",
+  "n": 30,
+  "planners": [
+    "naive",
+    "repair",
+    "oracle",
+    "llm",
+    "tuned_A",
+    "tuned_B"
+  ],
+  "llm_backend": "mlx",
+  "tuned_backend": "mlx",
+  "model": "mlx-community/Qwen2.5-3B-Instruct-4bit",
+  "K": 3,
+  "output_dir": "results/e3_mlx",
+  "optimizer_configs": {
+    "A": "configs/optimizer_default.json",
+    "B": "configs/optimizer_tight.json"
+  },
+  "adapters": {
+    "tuned_A": "runs/mlx_sft_A",
+    "tuned_B": "runs/mlx_sft_B"
+  }
+}

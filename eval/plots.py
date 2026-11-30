@@ -95,3 +95,53 @@ def plot_id_ood(id_summary: dict, ood_summary: dict, path: str | Path) -> Path:
     fig.savefig(path)
     plt.close(fig)
     return path
+
+
+def plot_shift(shift_summary: dict, path: str | Path) -> Path:
+    """Q2 plot: compare planners across optimizer configs (e.g. A vs B)."""
+    import numpy as np
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    runs = shift_summary.get("runs") or []
+    if not runs:
+        return path
+    planners: list[str] = []
+    for run in runs:
+        for name in run["metrics"].get("planners", {}):
+            if name not in planners:
+                planners.append(name)
+    if not planners:
+        return path
+    n_cfg = len(runs)
+    x = np.arange(len(planners))
+    width = min(0.36, 0.72 / max(1, n_cfg))
+    fig, ax = plt.subplots(figsize=(max(7.2, 1.3 * len(planners) + 2.0), 3.8), dpi=140)
+    for idx, run in enumerate(runs):
+        cfg_label = run["config"]
+        rates = [
+            run["metrics"]["planners"][name]["success_rate"]
+            if name in run["metrics"]["planners"]
+            else 0.0
+            for name in planners
+        ]
+        offset = (idx - (n_cfg - 1) / 2.0) * width
+        ax.bar(
+            x + offset,
+            rates,
+            width,
+            label=f"Config {cfg_label}",
+            color=COLORS[idx % len(COLORS)],
+        )
+    ax.set_xticks(x, planners)
+    ax.tick_params(axis="x", labelrotation=20)
+    ax.set_ylim(0, 1.05)
+    ax.set_ylabel("success rate")
+    ax.set_title("Q2: optimizer capability shift (Config A vs Config B)")
+    ax.legend(frameon=False)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+    return path
