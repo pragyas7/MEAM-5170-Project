@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Run an experiment from a JSON config. See configs/e1_test_id.json."""
-
+"""Run an E1 (test-ID), E2 (test-OOD), or E3 (capability shift) experiment from JSON config."""
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -16,24 +16,28 @@ from eval.runner import load_spec, run_experiment  # noqa: E402
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run a configured TAMP experiment")
-    parser.add_argument("config", help="JSON experiment spec")
-    parser.add_argument("--compare", default=None, help="second metrics.json for an ID vs OOD plot")
-    args = parser.parse_args()
-    spec = load_spec(args.config)
-    summary = run_experiment(spec)
-    if args.compare:
-        import json
+    ap = argparse.ArgumentParser(description="Run a configured PDDL + MuJoCo TAMP experiment")
+    ap.add_argument("config", help="Path to experiment JSON (e.g. configs/e1_id.json)")
+    ap.add_argument("--n", type=int, default=None, help="Override layout count")
+    ap.add_argument("--planners", default=None, help="Comma-separated planner override")
+    ap.add_argument("--output-dir", default=None, help="Override output directory")
+    ap.add_argument("--compare", default=None, help="Path to E1 metrics.json to emit Q1 id_ood.png")
+    args = ap.parse_args()
 
-        other = json.loads(Path(args.compare).read_text())
-        out = Path(spec.get("output_dir", "results/exp")) / "id_ood.png"
-        # The file passed to --compare is the other summary. If this run is OOD,
-        # plot it on the right.
-        if "ood" in spec.get("split", ""):
-            plot_id_ood(other, summary, out)
-        else:
-            plot_id_ood(summary, other, out)
-        print(f"wrote {out}")
+    spec = load_spec(args.config)
+    if args.n is not None:
+        spec["n"] = args.n
+    if args.planners:
+        spec["planners"] = [p.strip() for p in args.planners.split(",") if p.strip()]
+    if args.output_dir:
+        spec["output_dir"] = args.output_dir
+
+    summary = run_experiment(spec)
+    if args.compare and "planners" in summary:
+        id_summary = json.loads(Path(args.compare).read_text())
+        out_dir = Path(spec.get("output_dir", "results/exp"))
+        plot_id_ood(id_summary, summary, out_dir / "id_ood.png")
+        print(f"Wrote Q1 comparison plot: {out_dir / 'id_ood.png'}")
 
 
 if __name__ == "__main__":

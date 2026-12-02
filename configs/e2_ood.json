@@ -1,0 +1,24 @@
+{
+  "name": "E2",
+  "split": "test_ood",
+  "n": 40,
+  "planners": [
+    "naive",
+    "oracle",
+    "llm",
+    "llm_repair",
+    "tuned_A",
+    "tuned_A_repair",
+    "tuned_dpo"
+  ],
+  "llm_provider": "hf",
+  "tuned_provider": "hf",
+  "model": "Qwen/Qwen2.5-3B-Instruct",
+  "adapters": {
+    "tuned_A": "runs/sft_3060_A",
+    "tuned_dpo": "runs/dpo_3060_A"
+  },
+  "robot_config": "configs/robot_default.json",
+  "output_dir": "results/e2",
+  "K": 3
+}

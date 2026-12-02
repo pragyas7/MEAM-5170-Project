@@ -1,0 +1,22 @@
+{
+  "model": "Qwen/Qwen2.5-3B-Instruct",
+  "init_adapter": "runs/sft_3060_A",
+  "data_path": "data/out/train_A.dpo.jsonl",
+  "output_dir": "runs/dpo_3060_A",
+  "load_in_4bit": true,
+  "lora_r": 16,
+  "lora_alpha": 32,
+  "lora_dropout": 0.05,
+  "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+  "max_length": 3072,
+  "max_prompt_length": 2048,
+  "batch_size": 1,
+  "grad_accum": 8,
+  "learning_rate": 0.00005,
+  "beta": 0.1,
+  "max_steps": 150,
+  "warmup_ratio": 0.08,
+  "logging_steps": 10,
+  "save_steps": 75,
+  "seed": 0
+}

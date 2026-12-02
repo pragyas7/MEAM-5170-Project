@@ -1,27 +1,35 @@
 [project]
 name = "tgl-tamp"
-version = "0.1.0"
-description = "Trajectory-guided learning for task and motion planning (MEAM 5170)."
+version = "0.2.0"
+description = "Trajectory-guided learning for PDDL + MuJoCo mobile manipulation TAMP (MEAM 5170)."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "mujoco>=3.2",
     "numpy",
     "scipy",
     "matplotlib",
     "pillow",
     "pydantic>=2",
     "imageio",
-    "casadi",
 ]
 
 [project.optional-dependencies]
-train = [
+cuda = [
     "torch",
     "transformers",
     "peft",
     "trl",
     "datasets",
     "accelerate",
+    "bitsandbytes",
+]
+mlx = [
+    "mlx-lm",
+]
+api = [
+    "anthropic",
+    "openai",
 ]
 dev = ["pytest"]
 
@@ -31,4 +39,4 @@ testpaths = ["tests"]
 addopts = "-q"
 
 [tool.setuptools.packages.find]
-include = ["env*", "opt*", "planner*", "data*", "eval*"]
+include = ["env*", "planner*", "sim*", "data*", "eval*", "train*"]

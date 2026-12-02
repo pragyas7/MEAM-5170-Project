@@ -1,32 +1,29 @@
-"""Run a configured experiment and write metrics JSON plus plots.
+"""Experiment runner for E1 (test-ID), E2 (test-OOD), and E3 (robot capability shift).
 
-Planners
-    naive       one-shot direct plan, no optimizer feedback
-    repair      direct, then feedback, then the symbolic oracle (K retries)
-    oracle      symbolic plan, one shot
-    llm         zero-shot language model, one shot
-    llm_repair  language model with optimizer feedback, K retries
-
-`llm` planners are skipped, and the skip is recorded, when no model is configured.
-That keeps `scripts/run_baseline.py` runnable on a laptop with no API key.
+Planners:
+- `naive`: shortest purely symbolic PDDL plan (ignores hidden physics)
+- `oracle`: best MuJoCo-verified plan across physics-aware symbolic candidates
+- `llm`: zero-shot CoT LLM (few-shot prompted, one shot)
+- `llm_repair`: zero-shot CoT LLM with up to `K` rounds of MuJoCo failure feedback
+- `tuned_A` / `tuned_B` / `tuned_dpo`: fine-tuned QLoRA/MLX CoT planner
+- `tuned_A_repair` / `tuned_dpo_repair`: fine-tuned CoT planner + `K`-round MuJoCo feedback
 """
-
 from __future__ import annotations
 
+import gc
 import json
 import time
 from pathlib import Path
 
-from env.generator import load_split
+from env.layout_generator import load_split, with_robot
+from env.models import Layout, RobotSpec
 from eval.metrics import summarize
 from eval.plots import plot_failures, plot_planner_bars, plot_shift
-from opt.checker import check_plan
-from opt.config import OptimizerConfig, load_config
-from planner.llm import LLMError, build_client
-from planner.repair import repair
-from planner.schema import DoneAction, PlanParseError, parse_plan
-from planner.symbolic import direct_plan, symbolic_plan
-from planner.prompt import build_prompt
+from planner.generate_plans import LLMError, build_client
+from planner.repair import run_llm_with_repair
+from planner.symbolic import candidate_plans, naive_plan
+from sim.config import SimConfig, load_robot_config
+from sim.verifier import RolloutResult, verify_plan_mujoco
 
 
 def _adapter_for(name: str, spec: dict) -> str | None:
@@ -44,12 +41,7 @@ def _release_client(client) -> None:
     if client is None:
         return
     del client
-    try:
-        import gc
-
-        gc.collect()
-    except Exception:
-        pass
+    gc.collect()
     try:
         import torch
 
@@ -65,62 +57,134 @@ def _release_client(client) -> None:
         pass
 
 
-def run_experiment(spec: dict, *, config_path: str | None = None) -> dict:
-    """`spec` is the JSON experiment file, already parsed."""
-    if "optimizer_configs" in spec:
-        return _run_shift(spec)
-    config = load_config(spec.get("optimizer_config"))
-    return _run_split(spec, config, tag=spec.get("name", "exp"))
+def run_one(
+    layout: Layout,
+    planner: str,
+    sim_cfg: SimConfig | None = None,
+    *,
+    K: int = 3,
+    client=None,
+    reveal_narrow: bool = False,
+) -> RolloutResult:
+    sim_cfg = sim_cfg or SimConfig()
+    t0 = time.perf_counter()
+
+    if planner == "naive":
+        plan = naive_plan(layout)
+        res = verify_plan_mujoco(layout, plan, sim_cfg)
+        res.wall_time = time.perf_counter() - t0
+        return res
+
+    if planner == "oracle":
+        cands = candidate_plans(layout)
+        best: RolloutResult | None = None
+        first: RolloutResult | None = None
+        total_calls = 0
+        for idx, (_, plan) in enumerate(cands):
+            r = verify_plan_mujoco(layout, plan, sim_cfg)
+            total_calls += r.sim_calls
+            if first is None:
+                first = r
+            if r.success and (best is None or r.total_cost < best.total_cost):
+                best = r
+                best.attempts = idx + 1
+        out = best or first or RolloutResult(
+            success=False,
+            pddl_valid=False,
+            failure_reason="pddl_invalid",
+            message="no symbolic candidates found",
+        )
+        out.sim_calls = total_calls
+        out.wall_time = time.perf_counter() - t0
+        return out
+
+    if planner == "llm":
+        return run_llm_with_repair(
+            client,
+            layout,
+            lambda lay, p: verify_plan_mujoco(lay, p, sim_cfg),
+            K=1,
+            fewshot=True,
+            physics_hint=True,
+            reveal_narrow=reveal_narrow,
+        )
+
+    if planner == "llm_repair":
+        return run_llm_with_repair(
+            client,
+            layout,
+            lambda lay, p: verify_plan_mujoco(lay, p, sim_cfg),
+            K=K,
+            fewshot=True,
+            physics_hint=True,
+            reveal_narrow=reveal_narrow,
+        )
+
+    if planner.startswith("tuned"):
+        rounds = K if planner.endswith("_repair") else 1
+        return run_llm_with_repair(
+            client,
+            layout,
+            lambda lay, p: verify_plan_mujoco(lay, p, sim_cfg),
+            K=rounds,
+            fewshot=False,  # Matches exact CoT SFT/DPO training prompt!
+            physics_hint=True,
+            reveal_narrow=reveal_narrow,
+        )
+
+    raise ValueError(f"Unknown planner {planner!r}")
 
 
-def _run_split(spec: dict, config: OptimizerConfig, *, tag: str, config_name: str | None = None) -> dict:
+def _run_split(
+    spec: dict,
+    layouts: list[Layout],
+    robot: RobotSpec,
+    *,
+    tag: str,
+    config_name: str | None = None,
+) -> dict:
     split = spec["split"]
-    n = int(spec["n"])
-    planners = list(spec.get("planners", ["naive", "repair", "oracle"]))
+    n = len(layouts)
+    planners = list(spec.get("planners", ["naive", "oracle"]))
     K = int(spec.get("K", 3))
     out_dir = Path(spec.get("output_dir", f"results/{tag}"))
     out_dir.mkdir(parents=True, exist_ok=True)
-    layouts = load_split(split, n)
+    sim_cfg = SimConfig()
 
     base_client = None
-    llm_error = None
-    any_llm_used = False
-    if any(name.startswith("llm") for name in planners):
+    llm_err = None
+    any_llm = False
+    if any(p.startswith("llm") for p in planners):
         try:
             base_client = build_client(
-                spec.get("llm_backend", "auto"),
+                spec.get("llm_provider", "auto"),
                 model=spec.get("model"),
-                adapter=spec.get("adapter"),
+                base_url=spec.get("base_url"),
             )
-            any_llm_used = True
+            any_llm = True
         except LLMError as exc:
-            llm_error = str(exc)
+            llm_err = str(exc)
 
     by_planner: dict[str, list[dict]] = {}
-    skipped = []
-    # Cache adapter clients by adapter path, releasing previous adapter first so
-    # a 24 GB GPU never holds two 7B models simultaneously.
+    skipped: list[dict] = []
     active_adapter_path: str | None = None
     active_adapter_client = None
 
     try:
         for name in planners:
-            planner_client = None
+            client = None
             if name.startswith("llm"):
                 if base_client is None:
-                    skipped.append({"planner": name, "reason": llm_error})
+                    skipped.append({"planner": name, "reason": llm_err})
                     continue
-                planner_client = base_client
+                client = base_client
             elif name.startswith("tuned"):
                 adapter = _adapter_for(name, spec)
                 if not adapter or not Path(adapter).exists():
-                    skipped.append({"planner": name, "reason": f"missing adapter for {name}"})
+                    skipped.append({"planner": name, "reason": f"missing adapter {adapter}"})
                     continue
                 if adapter != active_adapter_path:
-                    # Release base model too before loading an adapter on tight VRAM.
-                    if base_client is not None and not any(
-                        p.startswith("llm") for p in planners[planners.index(name) :]
-                    ):
+                    if base_client is not None and not any(p.startswith("llm") for p in planners[planners.index(name) :]):
                         _release_client(base_client)
                         base_client = None
                     _release_client(active_adapter_client)
@@ -128,28 +192,31 @@ def _run_split(spec: dict, config: OptimizerConfig, *, tag: str, config_name: st
                     active_adapter_path = None
                     try:
                         active_adapter_client = build_client(
-                            spec.get("tuned_backend", "hf"),
+                            spec.get("tuned_provider", "hf"),
                             model=spec.get("model"),
                             adapter=adapter,
                         )
                         active_adapter_path = adapter
-                        any_llm_used = True
+                        any_llm = True
                     except Exception as exc:
                         skipped.append({"planner": name, "reason": str(exc)})
                         continue
-                planner_client = active_adapter_client
+                client = active_adapter_client
 
-            records = []
-            for index, layout in enumerate(layouts):
-                result = run_one(layout, name, config, K=K, client=planner_client, spec=spec)
-                row = result.to_dict(include_trajectories=False)
-                row["index"] = index
-                row["seed"] = layout.seed
-                row["topology"] = layout.topology
+            records: list[dict] = []
+            for idx, lay in enumerate(layouts):
+                res = run_one(lay, name, sim_cfg, K=K, client=client)
+                row = res.to_dict()
+                row["index"] = idx
+                row["id"] = lay.id
+                row["family"] = lay.family
+                row["topology"] = lay.topology
+                row["n_rooms"] = lay.n_rooms
                 records.append(row)
                 print(
-                    f"[{tag}] {name} {index + 1}/{n} seed={layout.seed} "
-                    f"success={result.success} reason={result.failure_reason} calls={result.optimizer_calls}",
+                    f"[{tag}] {name:14s} {idx + 1:2d}/{n} {lay.id:24s} "
+                    f"ok={str(res.success):5s} pddl={str(res.pddl_valid):5s} "
+                    f"reason={res.failure_reason} cost={res.total_cost:.1f}",
                     flush=True,
                 )
             by_planner[name] = records
@@ -162,97 +229,63 @@ def _run_split(spec: dict, config: OptimizerConfig, *, tag: str, config_name: st
         "split": split,
         "n": n,
         "config_name": config_name,
-        "optimizer": config.model_dump(),
-        "llm_configured": any_llm_used,
+        "robot": robot.model_dump(),
+        "llm_configured": any_llm,
         "skipped_planners": skipped,
         "planners": {
-            name: summarize(records, name=spec.get("name", tag), split=split, planner=name)
-            for name, records in by_planner.items()
+            name: summarize(recs, name=spec.get("name", tag), split=split, planner=name)
+            for name, recs in by_planner.items()
         },
     }
     (out_dir / "metrics.json").write_text(json.dumps(summary, indent=2))
-    with (out_dir / "records.jsonl").open("w") as handle:
-        for name, records in by_planner.items():
-            for row in records:
-                handle.write(json.dumps({"planner": name, **row}) + "\n")
+    with (out_dir / "records.jsonl").open("w") as f:
+        for name, recs in by_planner.items():
+            for row in recs:
+                f.write(json.dumps({"planner": name, **row}) + "\n")
     if summary["planners"]:
         plot_planner_bars(summary, out_dir / "success.png")
         plot_failures(summary, out_dir / "failures.png")
-    print(json.dumps({k: summary["planners"][k]["success_rate"] for k in summary["planners"]}, indent=2))
+    print(json.dumps({k: round(summary["planners"][k]["success_rate"], 4) for k in summary["planners"]}, indent=2))
     return summary
 
 
+def run_experiment(spec: dict) -> dict:
+    """Run E1/E2 (single robot config) or E3 (multiple robot configs via `with_robot`)."""
+    if "robot_configs" in spec:
+        return _run_shift(spec)
+    robot = load_robot_config(spec.get("robot_config"))
+    layouts = load_split(spec["split"], int(spec["n"]), robot=robot)
+    return _run_split(spec, layouts, robot, tag=spec.get("name", "exp"))
+
+
 def _run_shift(spec: dict) -> dict:
-    """E3: evaluate the same planners under more than one optimizer config.
+    """E3: Re-derive the EXACT SAME layouts under Config A and Config B using `with_robot()`."""
+    base_out = Path(spec.get("output_dir", "results/e3"))
+    base_out.mkdir(parents=True, exist_ok=True)
+    # Generate base layouts once under the first robot config, then apply `with_robot()` for every config!
+    cfg_items = list(spec["robot_configs"].items())
+    first_robot = load_robot_config(cfg_items[0][1])
+    base_layouts = load_split(spec["split"], int(spec["n"]), robot=first_robot)
 
-    Learned models, when their adapters exist, are evaluated under every
-    config. A model trained on config A and tested on config B is the
-    capability-shift comparison. The classical planners do not depend on a
-    training config; running them under B shows how much harder B is.
-    """
     out = {"name": spec.get("name", "E3"), "runs": []}
-    base_out = spec.get("output_dir", "results/e3")
-    for cfg_name, cfg_path in spec["optimizer_configs"].items():
+    for cfg_name, cfg_path in cfg_items:
+        rb = load_robot_config(cfg_path)
+        shifted_layouts = [with_robot(lay, rb) for lay in base_layouts]
         child = dict(spec)
-        child["optimizer_config"] = cfg_path
-        child["output_dir"] = str(Path(base_out) / cfg_name)
-        child.pop("optimizer_configs", None)
-        summary = _run_split(child, load_config(cfg_path), tag=f"{spec.get('name', 'E3')}-{cfg_name}", config_name=cfg_name)
+        child.pop("robot_configs", None)
+        child["output_dir"] = str(base_out / cfg_name)
+        summary = _run_split(
+            child,
+            shifted_layouts,
+            rb,
+            tag=f"{spec.get('name', 'E3')}-{cfg_name}",
+            config_name=cfg_name,
+        )
         out["runs"].append({"config": cfg_name, "metrics": summary})
-    Path(base_out).mkdir(parents=True, exist_ok=True)
-    (Path(base_out) / "shift.json").write_text(json.dumps(out, indent=2))
-    plot_shift(out, Path(base_out) / "shift.png")
+
+    (base_out / "shift.json").write_text(json.dumps(out, indent=2))
+    plot_shift(out, base_out / "shift.png")
     return out
-
-
-def run_one(layout, planner: str, config: OptimizerConfig, *, K: int = 3, client=None, spec: dict | None = None):
-    spec = spec or {}
-    t0 = time.perf_counter()
-    if planner == "naive":
-        result = check_plan(layout, direct_plan(layout), config)
-    elif planner == "oracle":
-        plan = symbolic_plan(layout) or [DoneAction(action="done")]
-        result = check_plan(layout, plan, config)
-    elif planner == "repair":
-        return repair(layout, config, K=K, mode="heuristic")
-    elif planner == "llm" or (planner.startswith("tuned") and not planner.endswith("_repair")):
-        result = _llm_once(layout, config, client)
-    elif planner == "llm_repair" or (planner.startswith("tuned") and planner.endswith("_repair")):
-        return repair(layout, config, K=K, mode="llm", client=client)
-    else:
-        raise ValueError(f"unknown planner {planner!r}")
-    result.wall_time = time.perf_counter() - t0
-    return result
-
-
-def _llm_once(layout, config, client):
-    prompt = build_prompt(layout, config)
-    try:
-        text = client.complete(prompt, temperature=0.0)
-        plan = parse_plan(text)
-    except PlanParseError as exc:
-        return _malformed(exc.message)
-    except Exception as exc:  # network / runtime errors stay visible in the record
-        return _malformed(str(exc))
-    return check_plan(layout, plan, config)
-
-
-def _malformed(message: str):
-    from opt.checker import PlanResult
-
-    return PlanResult(
-        success=False,
-        failure_reason="malformed_plan",
-        failed_step=0,
-        message=message,
-        total_cost=0.0,
-        total_solve_time=0.0,
-        wall_time=0.0,
-        optimizer_calls=0,
-        plan_length=0,
-        attempts=1,
-        goal_satisfied=False,
-    )
 
 
 def load_spec(path: str | Path) -> dict:

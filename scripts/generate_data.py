@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Label train layouts with the optimizer and write JSONL for SFT/DPO."""
-
+"""Generate MuJoCo-verified CoT SFT and DPO training datasets."""
 from __future__ import annotations
 
 import argparse
@@ -12,30 +11,28 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from data.generate import generate  # noqa: E402
-from opt.config import load_config  # noqa: E402
+from data.generate import generate_dataset  # noqa: E402
+from sim.config import load_robot_config  # noqa: E402
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate optimizer-labeled plans")
-    parser.add_argument("--split", default="train")
-    parser.add_argument("--n", type=int, default=20)
-    parser.add_argument("--candidates", type=int, default=4)
-    parser.add_argument("--out", default=str(ROOT / "data" / "out" / "train.jsonl"))
-    parser.add_argument("--optimizer", default=str(ROOT / "configs" / "optimizer_default.json"))
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--no-polish", action="store_true", help="skip IPOPT polish (same feasibility, much faster)")
-    args = parser.parse_args()
-    config = load_config(args.optimizer)
-    if args.no_polish:
-        config = config.model_copy(update={"polish": False})
-    summary = generate(
+    ap = argparse.ArgumentParser(description="Label layouts in MuJoCo for CoT SFT & DPO training")
+    ap.add_argument("--split", default="train", choices=["train", "test_id", "test_ood"])
+    ap.add_argument("--n", type=int, default=200)
+    ap.add_argument("--robot-config", default="configs/robot_default.json")
+    ap.add_argument("--out", default="data/out/train_A.labeled.jsonl")
+    ap.add_argument("--reveal-narrow", action="store_true")
+    ap.add_argument("--progress-every", type=int, default=20)
+    args = ap.parse_args()
+
+    robot = load_robot_config(args.robot_config)
+    summary = generate_dataset(
         args.split,
         args.n,
         args.out,
-        candidates=args.candidates,
-        config=config,
-        seed=args.seed,
+        robot=robot,
+        reveal_narrow=args.reveal_narrow,
+        progress_every=args.progress_every,
     )
     print(json.dumps(summary, indent=2))
 

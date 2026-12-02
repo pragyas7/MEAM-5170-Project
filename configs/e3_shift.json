@@ -1,25 +1,27 @@
 {
   "name": "E3",
   "split": "test_id",
-  "n": 30,
+  "n": 32,
   "planners": [
     "naive",
-    "repair",
     "oracle",
     "llm",
-    "llm_repair",
     "tuned_A",
-    "tuned_B"
+    "tuned_B",
+    "tuned_dpo"
   ],
-  "model": "Qwen/Qwen2.5-7B-Instruct",
-  "K": 3,
-  "output_dir": "results/e3",
-  "optimizer_configs": {
-    "A": "configs/optimizer_default.json",
-    "B": "configs/optimizer_tight.json"
-  },
+  "llm_provider": "hf",
+  "tuned_provider": "hf",
+  "model": "Qwen/Qwen2.5-3B-Instruct",
   "adapters": {
-    "tuned_A": "runs/sft_A",
-    "tuned_B": "runs/sft_B"
-  }
+    "tuned_A": "runs/sft_3060_A",
+    "tuned_B": "runs/sft_3060_B",
+    "tuned_dpo": "runs/dpo_3060_A"
+  },
+  "robot_configs": {
+    "A": "configs/robot_default.json",
+    "B": "configs/robot_tight.json"
+  },
+  "output_dir": "results/e3",
+  "K": 3
 }

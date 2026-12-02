@@ -1,10 +1,5 @@
-"""Local Apple Silicon (Metal) QLoRA SFT via mlx-lm.
-
-Reads the exact `.sft.jsonl` files written by `scripts/generate_data.py`,
-splits them into MLX's `{train,valid}.jsonl` format, and runs `mlx_lm lora`
-with `--mask-prompt` so loss is computed only on the assistant's JSON plan.
-"""
-
+#!/usr/bin/env python3
+"""Local Apple Silicon (Metal) QLoRA CoT SFT trainer via mlx-lm."""
 from __future__ import annotations
 
 import argparse
@@ -15,25 +10,15 @@ import sys
 from pathlib import Path
 
 
-def prepare_mlx_split(sft_jsonl: Path, work_dir: Path, *, val_frac: float = 0.05, seed: int = 0) -> tuple[int, int]:
+def prepare_mlx_split(sft_jsonl: Path, work_dir: Path, *, val_frac: float = 0.06, seed: int = 0) -> tuple[int, int]:
     rows = []
-    with sft_jsonl.open() as handle:
-        for line in handle:
+    with sft_jsonl.open() as f:
+        for line in f:
             line = line.strip()
             if not line:
                 continue
             rec = json.loads(line)
-            if "messages" in rec:
-                rows.append({"messages": rec["messages"]})
-            else:
-                rows.append(
-                    {
-                        "messages": [
-                            {"role": "user", "content": rec["prompt"]},
-                            {"role": "assistant", "content": rec["completion"]},
-                        ]
-                    }
-                )
+            rows.append({"messages": rec["messages"]})
     if not rows:
         raise SystemExit(f"Empty SFT file: {sft_jsonl}")
     rng = random.Random(seed)
@@ -42,23 +27,23 @@ def prepare_mlx_split(sft_jsonl: Path, work_dir: Path, *, val_frac: float = 0.05
     val_rows = rows[:n_val]
     train_rows = rows[n_val:]
     work_dir.mkdir(parents=True, exist_ok=True)
-    with (work_dir / "train.jsonl").open("w") as handle:
-        for row in train_rows:
-            handle.write(json.dumps(row) + "\n")
-    with (work_dir / "valid.jsonl").open("w") as handle:
-        for row in val_rows:
-            handle.write(json.dumps(row) + "\n")
+    with (work_dir / "train.jsonl").open("w") as f:
+        for r in train_rows:
+            f.write(json.dumps(r) + "\n")
+    with (work_dir / "valid.jsonl").open("w") as f:
+        for r in val_rows:
+            f.write(json.dumps(r) + "\n")
     return len(train_rows), len(val_rows)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Apple Silicon MLX QLoRA SFT for the TAMP planner")
-    parser.add_argument("--config", default="configs/sft_mlx_A.json")
-    parser.add_argument("--data", default=None)
-    parser.add_argument("--output-dir", default=None)
-    parser.add_argument("--iters", type=int, default=None)
-    parser.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args()
+    ap = argparse.ArgumentParser(description="Apple Silicon MLX QLoRA CoT SFT trainer")
+    ap.add_argument("--config", default="configs/sft_mlx_A.json")
+    ap.add_argument("--data", default=None)
+    ap.add_argument("--output-dir", default=None)
+    ap.add_argument("--iters", type=int, default=None)
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
 
     cfg = json.loads(Path(args.config).read_text())
     if args.data:
@@ -97,17 +82,17 @@ def main() -> None:
         "--learning-rate",
         str(float(cfg.get("learning_rate", 1e-4))),
         "--max-seq-length",
-        str(int(cfg.get("max_length", 1536))),
+        str(int(cfg.get("max_length", 2560))),
         "--adapter-path",
         str(cfg["output_dir"]),
         "--steps-per-report",
         str(int(cfg.get("steps_per_report", 25))),
         "--steps-per-eval",
-        str(int(cfg.get("steps_per_eval", 100))),
+        str(int(cfg.get("steps_per_eval", 125))),
         "--save-every",
         str(int(cfg.get("save_every", 125))),
         "--val-batches",
-        str(int(cfg.get("val_batches", 10))),
+        str(int(cfg.get("val_batches", 8))),
         "--seed",
         str(int(cfg.get("seed", 0))),
     ]
@@ -115,7 +100,7 @@ def main() -> None:
         cmd.append("--grad-checkpoint")
     print("Command:", " ".join(cmd))
     if args.dry_run:
-        print("dry-run ok")
+        print("Dry-run OK")
         return
     subprocess.run(cmd, check=True)
 

@@ -1,15 +1,57 @@
-"""2D mobile-manipulation domain: layouts, geometry, text, rendering."""
+"""Environment package: world models, occupancy geometry, procedural layouts, and PDDL abstraction."""
 
-from env.generator import gen_layout, instance_spec, load_split
-from env.models import Layout
-from env.serialize import layout_from_json, layout_to_json, scene_text
+from env.geometry import HEADING_ANGLE, HEADING_VEC, OPPOSITE, OccupancyGrid
+from env.layout_generator import FAMILIES, GenConfig, generate_layout, with_robot
+from env.models import (
+    Alcove,
+    BoxState,
+    Doorway,
+    Goal,
+    GoalAtom,
+    Heading,
+    Layout,
+    Pose,
+    Rect,
+    RobotSpec,
+    Room,
+    SceneState,
+    Wall,
+    Waypoint,
+    WpEdge,
+    WpKind,
+    Zone,
+)
+from env.pddl import SymEdge, SymObject, SymWaypoint, SymbolicProblem, layout_to_symbolic
 
 __all__ = [
+    "Alcove",
+    "BoxState",
+    "Doorway",
+    "FAMILIES",
+    "GenConfig",
+    "Goal",
+    "GoalAtom",
+    "HEADING_ANGLE",
+    "HEADING_VEC",
+    "Heading",
     "Layout",
-    "gen_layout",
-    "instance_spec",
-    "layout_from_json",
-    "layout_to_json",
-    "load_split",
-    "scene_text",
+    "OPPOSITE",
+    "OccupancyGrid",
+    "Pose",
+    "Rect",
+    "RobotSpec",
+    "Room",
+    "SceneState",
+    "SymEdge",
+    "SymObject",
+    "SymWaypoint",
+    "SymbolicProblem",
+    "Wall",
+    "Waypoint",
+    "WpEdge",
+    "WpKind",
+    "Zone",
+    "generate_layout",
+    "layout_to_symbolic",
+    "with_robot",
 ]

@@ -1,116 +1,77 @@
-"""Iterative repair.
-
-The proposer gets the optimizer's failure reason and tries again, up to K
-retries (K=3, so four proposals). The default proposer is classical:
-
-0. direct plan (the untrained guess)
-1. the same goal with explicit unblocks for doors named in the failure
-2. the symbolic oracle
-3. the symbolic oracle again only if the previous plan differed
-
-`llm` mode uses the same loop with the language model as the proposer.
-"""
-
+"""Iterative in-context feedback repair loop (PDDL + MuJoCo rollout diagnostics)."""
 from __future__ import annotations
 
 import time
+from typing import Callable
 
 from env.models import Layout
-from opt.checker import PlanResult, check_plan
-from opt.config import OptimizerConfig
-from planner.prompt import build_prompt
-from planner.schema import PlanParseError, parse_plan, plan_to_json
-from planner.symbolic import direct_plan, feedback_plan, symbolic_plan
+from env.pddl import scenario_record
+from planner.generate_plans import generate_plan
 
 
-def repair(
+def run_llm_with_repair(
+    client,
     layout: Layout,
-    config: OptimizerConfig | None = None,
+    verify_fn: Callable[[Layout, list[list[str]]], object],
     *,
     K: int = 3,
-    mode: str = "heuristic",
-    client=None,
-    store_trajectories: bool = False,
-) -> PlanResult:
-    config = config or OptimizerConfig()
-    feedback: list[dict] = []
-    calls = 0
+    fewshot: bool = True,
+    physics_hint: bool = True,
+    include_domain: bool = True,
+    reveal_narrow: bool = False,
+):
+    """Run up to `K` rounds of LLM CoT generation + MuJoCo verification with failure feedback."""
+    sc = scenario_record(layout, reveal_narrow=reveal_narrow)
+    history: list[dict] = []
     t0 = time.perf_counter()
-    last: PlanResult | None = None
-    seen: set[str] = set()
-    for attempt in range(K + 1):
-        try:
-            plan = _propose(layout, config, feedback, attempt, mode=mode, client=client)
-        except PlanParseError as exc:
-            last = PlanResult(
+    total_sim_calls = 0
+    last_result = None
+    last_raw = ""
+
+    for attempt in range(1, max(1, K) + 1):
+        gen = generate_plan(
+            client,
+            sc,
+            history=history if history else None,
+            fewshot=fewshot,
+            physics_hint=physics_hint,
+            include_domain=include_domain,
+        )
+        last_raw = gen["raw"]
+        if gen["parse_errors"] or not gen["plan"]:
+            err_msg = "; ".join(gen["parse_errors"]) if gen["parse_errors"] else "empty <plan> block"
+            from sim.verifier import RolloutResult
+
+            last_result = RolloutResult(
                 success=False,
+                pddl_valid=False,
                 failure_reason="malformed_plan",
                 failed_step=0,
-                message=exc.message,
+                message=f"Parse error: {err_msg}",
                 total_cost=0.0,
-                total_solve_time=0.0,
-                wall_time=0.0,
-                optimizer_calls=calls,
-                plan_length=0,
-                attempts=attempt + 1,
-                goal_satisfied=False,
-                steps=[],
-                plan=[],
+                sim_time=0.0,
+                wall_time=time.perf_counter() - t0,
+                sim_calls=total_sim_calls,
+                plan_length=len(gen["plan"]),
+                attempts=attempt,
+                plan=gen["plan"],
+                raw_response=last_raw,
             )
-            feedback.append(
-                {
-                    "attempt": attempt,
-                    "plan": [],
-                    "failure_reason": "malformed_plan",
-                    "failed_step": 0,
-                    "message": exc.message,
-                }
-            )
+            history.append({"response": last_raw, "feedback": last_result.message})
             continue
-        signature = plan_to_json(plan)
-        if signature in seen and attempt > 0:
-            # Don't spend another optimizer call on a plan we already rejected.
-            continue
-        seen.add(signature)
-        result = check_plan(layout, plan, config, store_trajectories=store_trajectories)
-        calls += result.optimizer_calls
-        result.attempts = attempt + 1
-        result.optimizer_calls = calls
-        result.wall_time = time.perf_counter() - t0
-        last = result
-        if result.success:
-            return result
-        feedback.append(
-            {
-                "attempt": attempt,
-                "plan": result.plan,
-                "failure_reason": result.failure_reason,
-                "failed_step": result.failed_step,
-                "message": result.message,
-            }
-        )
-    assert last is not None
-    last.optimizer_calls = calls
-    last.attempts = K + 1
-    last.wall_time = time.perf_counter() - t0
-    return last
 
+        res = verify_fn(layout, gen["plan"])
+        total_sim_calls += res.sim_calls
+        res.attempts = attempt
+        res.sim_calls = total_sim_calls
+        res.wall_time = time.perf_counter() - t0
+        res.raw_response = last_raw
+        last_result = res
+        if res.success:
+            return res
+        history.append({"response": last_raw, "feedback": res.feedback_text()})
 
-def _propose(layout, config, feedback, attempt: int, *, mode: str, client):
-    if mode == "llm":
-        if client is None:
-            raise PlanParseError("no LLM client configured")
-        prompt = build_prompt(layout, config, feedback)
-        temperature = 0.0 if attempt == 0 else 0.4
-        text = client.complete(prompt, temperature=temperature)
-        return parse_plan(text)
-    if attempt == 0:
-        return direct_plan(layout)
-    if attempt == 1 and feedback:
-        return feedback_plan(layout, feedback[-1].get("message") or "")
-    planned = symbolic_plan(layout)
-    if planned is not None:
-        return planned
-    if feedback:
-        return feedback_plan(layout, feedback[-1].get("message") or "")
-    return direct_plan(layout)
+    assert last_result is not None
+    last_result.wall_time = time.perf_counter() - t0
+    last_result.sim_calls = total_sim_calls
+    return last_result

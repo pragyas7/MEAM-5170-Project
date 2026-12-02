@@ -1,23 +1,22 @@
 {
   "name": "E2-MLX",
   "split": "test_ood",
-  "n": 50,
+  "n": 40,
   "planners": [
     "naive",
-    "repair",
     "oracle",
     "llm",
     "llm_repair",
     "tuned_A",
     "tuned_A_repair"
   ],
-  "llm_backend": "mlx",
-  "tuned_backend": "mlx",
+  "llm_provider": "mlx",
+  "tuned_provider": "mlx",
   "model": "mlx-community/Qwen2.5-3B-Instruct-4bit",
   "adapters": {
     "tuned_A": "runs/mlx_sft_A"
   },
-  "optimizer_config": "configs/optimizer_default.json",
+  "robot_config": "configs/robot_default.json",
   "output_dir": "results/e2_mlx",
   "K": 3
 }

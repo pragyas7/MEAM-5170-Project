@@ -1,0 +1,10 @@
+{
+  "length": 0.50,
+  "width": 0.40,
+  "arm_extra": 0.30,
+  "margin": 0.03,
+  "v_max": 0.50,
+  "w_max": 1.00,
+  "max_push_force": 30.0,
+  "max_grasp_mass": 7.0
+}

@@ -1,226 +1,623 @@
-"""Classical task planner on the room graph.
+"""Exact graph-search PDDL planners and faithful Chain-of-Thought trace generator.
 
-This is the oracle. It searches symbolic pushes and navigates; it does not call
-the trajectory optimizer. A plan it returns is a candidate the optimizer still
-has to accept. Blocked doorways are doors a box is currently wedged in.
-Pushing that box into a room opens the door.
+Provides:
+- `naive_plan(layout)`: shortest purely symbolic plan ignoring hidden physics
+  (ignores blocked doorways, no_turn_arm, heavy/slippery/fragile, narrow doors).
+- `solve_symbolic(layout, ...)`: configurable search planner (push vs grasp,
+  stow-before-turn, blocker clearing, doorway clearance).
+- `candidate_plans(layout)`: diverse candidate plans for MuJoCo physics labeling
+  (yielding both feasible winners for SFT and PDDL-valid/physics-failed negatives for DPO).
+- `plan_to_cot(problem, plan)`: builds exact `<reasoning>...</reasoning><plan>...</plan>`
+  matching the format expected by `generate_plans.py`.
 """
-
 from __future__ import annotations
 
 import heapq
+import math
+from typing import Literal
 
-from env.geometry import containing_room
-from env.models import Layout
-from planner.schema import DoneAction, NavigateAction, PushAction
+from env.geometry import OPPOSITE
+from env.models import BoxState, Layout
+from env.pddl import SymbolicProblem, layout_to_symbolic
+from planner.validator import PDDLState, initial_state, validate_plan
+
+HEADINGS = ("north", "east", "south", "west")
+Mode = Literal["grasp", "push", "auto"]
 
 
-def symbolic_plan(layout: Layout, *, max_depth: int = 10, max_expansions: int = 20000) -> list | None:
-    names = [box.name for box in layout.state.boxes]
-    robot = containing_room(layout, layout.state.robot.pose.x, layout.state.robot.pose.y)
-    if robot is None:
-        return None
-    start_locs = tuple(_box_location(layout, box) for box in layout.state.boxes)
-    start = (robot, start_locs)
-    goals = list(layout.goal.atoms)
+def _build_adj(layout: Layout) -> dict[str, list[tuple[str, str, float, float]]]:
+    """Return adjacency map: wp -> list[(neighbor, heading, length, min_width)]."""
+    adj: dict[str, list[tuple[str, str, float, float]]] = {w.name: [] for w in layout.waypoints}
+    for e in layout.edges:
+        adj[e.a].append((e.b, e.heading, e.length, e.min_width))
+        adj[e.b].append((e.a, OPPOSITE[e.heading], e.length, e.min_width))
+    return adj
 
-    def heuristic(state: tuple) -> int:
-        rob, locs = state
-        loc = dict(zip(names, locs))
-        score = 0
-        for atom in goals:
-            if atom.kind == "box_in_room" and loc.get(atom.object) != atom.room:
-                score += 1
-            elif atom.kind == "robot_in_room" and rob != atom.room:
-                score += 1
-        return score
 
-    parent: dict[tuple, tuple | None] = {start: None}
-    best_g = {start: 0}
-    heap: list[tuple[int, int, tuple]] = [(heuristic(start), 0, start)]
-    expansions = 0
-    while heap and expansions < max_expansions:
-        _, g, state = heapq.heappop(heap)
-        if g != best_g.get(state, 10**9):
+def _move_robot_only(
+    adj: dict[str, list[tuple[str, str, float, float]]],
+    state: PDDLState,
+    target_wp: str,
+    *,
+    no_turn: set[str],
+    no_turn_arm: set[str],
+    blocked_wps: set[str],
+    respect_arm_turn: bool = True,
+    target_heading: str | None = None,
+    end_arm: str | None = None,
+    forward_into_target: bool = False,
+) -> tuple[list[list[str]], PDDLState] | None:
+    """Exact Dijkstra for moving the robot (not holding anything) to `target_wp`."""
+    start = (state.robot_at, state.facing, state.arm_at)
+    pq: list[tuple[float, int, tuple[str, str, str]]] = [(0.0, 0, start)]
+    best: dict[tuple[str, str, str], float] = {start: 0.0}
+    parent: dict[tuple[str, str, str], tuple[tuple[str, str, str], list[str]]] = {}
+    counter = 1
+
+    while pq:
+        cost, _, cur = heapq.heappop(pq)
+        if cost > best.get(cur, float("inf")) + 1e-9:
             continue
-        expansions += 1
-        if heuristic(state) == 0:
-            return _reconstruct(parent, state)
-        if g >= max_depth:
-            continue
-        for action, nxt in _successors(layout, names, state, goals):
-            ng = g + 1
-            if ng < best_g.get(nxt, 10**9):
-                best_g[nxt] = ng
-                parent[nxt] = (state, action)
-                heapq.heappush(heap, (ng + heuristic(nxt), ng, nxt))
+        wp, h, arm = cur
+        if wp == target_wp:
+            if (target_heading is None or h == target_heading) and (end_arm is None or arm == end_arm):
+                actions: list[list[str]] = []
+                node = cur
+                while node in parent:
+                    prev, act = parent[node]
+                    actions.append(act)
+                    node = prev
+                actions.reverse()
+                nxt = state.copy()
+                nxt.robot_at, nxt.facing, nxt.arm_at = wp, h, arm
+                return actions, nxt
+
+        # 1. Move arm
+        other_arm = "stowed" if arm == "extended-low" else "extended-low"
+        nxt_state = (wp, h, other_arm)
+        nc = cost + 0.6
+        if nc < best.get(nxt_state, float("inf")):
+            best[nxt_state] = nc
+            parent[nxt_state] = (cur, ["move-arm", arm, other_arm])
+            heapq.heappush(pq, (nc, counter, nxt_state))
+            counter += 1
+
+        # 2. Turn in place (prefer turning with arm stowed; avoid turning right on top of a box at target_wp)
+        can_turn_here = wp not in no_turn and (not respect_arm_turn or arm == "stowed" or wp not in no_turn_arm)
+        if forward_into_target and wp == target_wp and wp != state.robot_at:
+            can_turn_here = False
+        arm_penalty = 0.35 if arm == "extended-low" else 0.0
+        if can_turn_here:
+            for nh in HEADINGS:
+                if nh == h:
+                    continue
+                nxt_state = (wp, nh, arm)
+                nc = cost + 1.0 + arm_penalty
+                if nc < best.get(nxt_state, float("inf")):
+                    best[nxt_state] = nc
+                    parent[nxt_state] = (cur, ["turn", wp, h, nh])
+                    heapq.heappush(pq, (nc, counter, nxt_state))
+                    counter += 1
+
+        # 3. Drive forward / backward (prefer traveling with arm stowed until arrival)
+        opp = OPPOSITE[h]
+        for nb, eh, elen, _ in adj[wp]:
+            if nb in blocked_wps and nb != target_wp:
+                continue
+            if eh == h:
+                nxt_state = (nb, h, arm)
+                nc = cost + elen + 0.5 + arm_penalty
+                if nc < best.get(nxt_state, float("inf")):
+                    best[nxt_state] = nc
+                    parent[nxt_state] = (cur, ["drive-forward", wp, nb, h])
+                    heapq.heappush(pq, (nc, counter, nxt_state))
+                    counter += 1
+            elif eh == opp:
+                if forward_into_target and nb == target_wp:
+                    continue
+                nxt_state = (nb, h, arm)
+                nc = cost + elen + 0.65 + arm_penalty
+                if nc < best.get(nxt_state, float("inf")):
+                    best[nxt_state] = nc
+                    parent[nxt_state] = (cur, ["drive-backward", wp, nb, h, opp])
+                    heapq.heappush(pq, (nc, counter, nxt_state))
+                    counter += 1
+
     return None
 
 
-def direct_plan(layout: Layout) -> list:
-    """One-shot plan that ignores blockers and multi-room paths.
-
-    This is the untrained proposer: for every unsatisfied atom, walk up to the
-    object and push it straight at its goal region.
-    """
-    actions = []
-    for atom in layout.goal.atoms:
-        if atom.kind == "box_in_room":
-            box = layout.state.box(atom.object)
-            if _box_location(layout, box) == atom.room:
-                continue
-            if box.blocking:
-                door = layout.doorway(box.blocking)
-                approach = door.room_b if atom.room == door.room_a else door.room_a
-                actions.append(NavigateAction(action="navigate", region=approach))
-            else:
-                room = containing_room(layout, box.pose.x, box.pose.y) or layout.rooms[0].name
-                actions.append(NavigateAction(action="navigate", region=room))
-            actions.append(PushAction(action="push", box=box.name, target_region=atom.room))
-        elif atom.kind == "robot_in_room":
-            here = containing_room(layout, layout.state.robot.pose.x, layout.state.robot.pose.y)
-            if here != atom.room:
-                actions.append(NavigateAction(action="navigate", region=atom.room))
-    actions.append(DoneAction(action="done"))
-    return actions
+def _box_width_for_heading(box: BoxState, heading: str) -> float:
+    # Conservative swept width across a doorway accounting for 90-degree turns while carried
+    return max(box.sx, box.sy)
 
 
-def feedback_plan(layout: Layout, message: str) -> list:
-    """Insert an unblock for every door named in an optimizer failure, then retry."""
-    actions = []
-    blob = ""
-    if message:
-        token = "blocked_doors="
-        if token in message:
-            blob = message.split(token, 1)[1].split()[0].strip().strip(".")
-    if blob and blob != "none":
-        for item in blob.split(","):
-            if ":" not in item or item.endswith(":None"):
+def _transport_box_grasp(
+    adj: dict[str, list[tuple[str, str, float, float]]],
+    state: PDDLState,
+    box: BoxState,
+    target_wp: str,
+    *,
+    no_turn: set[str],
+    no_turn_arm: set[str],
+    blocked_wps: set[str],
+    respect_arm_turn: bool,
+    respect_door_width: bool,
+    margin: float,
+) -> tuple[list[list[str]], PDDLState] | None:
+    """Grasp `box` at its current waypoint, drive/pull to `target_wp`, then release."""
+    src = state.obj_at[box.name]
+    if src == target_wp:
+        return [], state.copy()
+
+    # Determine valid arrival/departure headings at `src` and search full grasp+carry+release
+    # First move robot to `src` with arm extended-low and hand open.
+    # Try every reachable arrival heading at `src` (important for no-turn alcoves!).
+    best_total: tuple[float, list[list[str]], PDDLState] | None = None
+
+    # If robot is already at `src`, keep its current heading so it grasps the box it is already facing!
+    cand_headings = (state.facing,) if state.robot_at == src else HEADINGS
+    for start_h in cand_headings:
+        pre = _move_robot_only(
+            adj,
+            state,
+            src,
+            no_turn=no_turn,
+            no_turn_arm=no_turn_arm,
+            blocked_wps=blocked_wps - {src},
+            respect_arm_turn=respect_arm_turn,
+            target_heading=start_h,
+            end_arm="extended-low",
+            forward_into_target=True,
+        )
+        if pre is None:
+            continue
+        pre_acts, mid = pre
+        setup = list(pre_acts)
+        if not mid.hand_open:
+            setup.append(["open-hand"])
+            mid.hand_open = True
+            mid.holding.clear()
+        setup.append(["grasp", box.name, src])
+        mid.holding.add(box.name)
+        mid.hand_open = False
+
+        # Dijkstra while holding box (arm must stay extended-low!)
+        start = (src, start_h)
+        pq: list[tuple[float, int, tuple[str, str]]] = [(0.0, 0, start)]
+        best: dict[tuple[str, str], float] = {start: 0.0}
+        parent: dict[tuple[str, str], tuple[tuple[str, str], list[str]]] = {}
+        counter = 1
+
+        while pq:
+            cost, _, cur = heapq.heappop(pq)
+            if cost > best.get(cur, float("inf")) + 1e-9:
                 continue
-            door_name, box_name = item.split(":", 1)
-            try:
-                door = layout.doorway(door_name)
-                layout.state.box(box_name)
-            except KeyError:
+            wp, h = cur
+            if wp == target_wp:
+                carry: list[list[str]] = []
+                node = cur
+                while node in parent:
+                    prev, act = parent[node]
+                    carry.append(act)
+                    node = prev
+                carry.reverse()
+                carry.append(["open-hand"])
+                end = mid.copy()
+                end.robot_at = target_wp
+                end.facing = h
+                end.obj_at[box.name] = target_wp
+                end.hand_open = True
+                end.holding.clear()
+                full = setup + carry
+                total_cost = len(setup) + cost + 1.0
+                if best_total is None or total_cost < best_total[0]:
+                    best_total = (total_cost, full, end)
+                break
+
+            # Turn while holding: forbidden at no_turn AND (if respect_arm_turn) no_turn_arm!
+            can_turn_here = wp not in no_turn and (not respect_arm_turn or wp not in no_turn_arm)
+            if can_turn_here:
+                for nh in HEADINGS:
+                    if nh == h:
+                        continue
+                    nxt_state = (wp, nh)
+                    nc = cost + 1.2
+                    if nc < best.get(nxt_state, float("inf")):
+                        best[nxt_state] = nc
+                        parent[nxt_state] = (cur, ["turn", wp, h, nh])
+                        heapq.heappush(pq, (nc, counter, nxt_state))
+                        counter += 1
+
+            opp = OPPOSITE[h]
+            for nb, eh, elen, min_w in adj[wp]:
+                if nb in blocked_wps and nb != target_wp:
+                    continue
+                if respect_door_width and min_w < _box_width_for_heading(box, eh) + 2.0 * margin:
+                    continue
+                if eh == h:
+                    nxt_state = (nb, h)
+                    nc = cost + elen + 0.6
+                    if nc < best.get(nxt_state, float("inf")):
+                        best[nxt_state] = nc
+                        parent[nxt_state] = (cur, ["drive-forward", wp, nb, h])
+                        heapq.heappush(pq, (nc, counter, nxt_state))
+                        counter += 1
+                elif eh == opp:
+                    nxt_state = (nb, h)
+                    nc = cost + elen + 0.7
+                    if nc < best.get(nxt_state, float("inf")):
+                        best[nxt_state] = nc
+                        parent[nxt_state] = (cur, ["drive-backward", wp, nb, h, opp])
+                        heapq.heappush(pq, (nc, counter, nxt_state))
+                        counter += 1
+
+    if best_total is None:
+        return None
+    return best_total[1], best_total[2]
+
+
+def _transport_box_push(
+    adj: dict[str, list[tuple[str, str, float, float]]],
+    state: PDDLState,
+    box: BoxState,
+    target_wp: str,
+    *,
+    no_turn: set[str],
+    no_turn_arm: set[str],
+    blocked_wps: set[str],
+    respect_arm_turn: bool,
+    respect_door_width: bool,
+    margin: float,
+) -> tuple[list[list[str]], PDDLState] | None:
+    """Push `box` from its current waypoint to `target_wp` (stowing arm before turns if needed)."""
+    src = state.obj_at[box.name]
+    if src == target_wp:
+        return [], state.copy()
+
+    best_total: tuple[float, list[list[str]], PDDLState] | None = None
+    # If robot is already at `src`, keep its current heading so it grasps the box it is already facing!
+    cand_headings = (state.facing,) if state.robot_at == src else HEADINGS
+    for start_h in cand_headings:
+        pre = _move_robot_only(
+            adj,
+            state,
+            src,
+            no_turn=no_turn,
+            no_turn_arm=no_turn_arm,
+            blocked_wps=blocked_wps - {src},
+            respect_arm_turn=respect_arm_turn,
+            target_heading=start_h,
+            end_arm="extended-low",
+            forward_into_target=True,
+        )
+        if pre is None:
+            continue
+        pre_acts, mid = pre
+        setup = list(pre_acts)
+        if mid.holding:
+            setup.append(["open-hand"])
+            mid.hand_open = True
+            mid.holding.clear()
+        if mid.hand_open:
+            setup.append(["close-hand"])
+            mid.hand_open = False
+
+        start = (src, start_h, "extended-low")
+        pq: list[tuple[float, int, tuple[str, str, str]]] = [(0.0, 0, start)]
+        best: dict[tuple[str, str, str], float] = {start: 0.0}
+        parent: dict[tuple[str, str, str], tuple[tuple[str, str, str], list[str]]] = {}
+        counter = 1
+
+        while pq:
+            cost, _, cur = heapq.heappop(pq)
+            if cost > best.get(cur, float("inf")) + 1e-9:
                 continue
-            actions.append(NavigateAction(action="navigate", region=door.room_a))
-            actions.append(PushAction(action="push", box=box_name, target_region=door.room_b))
-    tail = direct_plan(layout)
-    if tail and tail[-1].action == "done":
-        actions.extend(tail)
+            wp, h, arm = cur
+            if wp == target_wp:
+                push_acts: list[list[str]] = []
+                node = cur
+                while node in parent:
+                    prev, act = parent[node]
+                    push_acts.append(act)
+                    node = prev
+                push_acts.reverse()
+                end = mid.copy()
+                end.robot_at = target_wp
+                end.facing = h
+                end.arm_at = arm
+                end.obj_at[box.name] = target_wp
+                full = setup + push_acts
+                total_cost = len(setup) + cost
+                if best_total is None or total_cost < best_total[0]:
+                    best_total = (total_cost, full, end)
+                break
+
+            # Move arm (allows stowing before turning at no_turn_arm!)
+            other_arm = "stowed" if arm == "extended-low" else "extended-low"
+            nxt_state = (wp, h, other_arm)
+            nc = cost + 0.6
+            if nc < best.get(nxt_state, float("inf")):
+                best[nxt_state] = nc
+                parent[nxt_state] = (cur, ["move-arm", arm, other_arm])
+                heapq.heappush(pq, (nc, counter, nxt_state))
+                counter += 1
+
+            # Turn in place
+            can_turn_here = wp not in no_turn and (not respect_arm_turn or arm == "stowed" or wp not in no_turn_arm)
+            if can_turn_here:
+                for nh in HEADINGS:
+                    if nh == h:
+                        continue
+                    nxt_state = (wp, nh, arm)
+                    nc = cost + 1.0
+                    if nc < best.get(nxt_state, float("inf")):
+                        best[nxt_state] = nc
+                        parent[nxt_state] = (cur, ["turn", wp, h, nh])
+                        heapq.heappush(pq, (nc, counter, nxt_state))
+                        counter += 1
+
+            # Push forward along heading (requires arm extended-low)
+            if arm == "extended-low":
+                for nb, eh, elen, min_w in adj[wp]:
+                    if eh != h:
+                        continue
+                    if nb in blocked_wps and nb != target_wp:
+                        continue
+                    if respect_door_width and min_w < _box_width_for_heading(box, eh) + 2.0 * margin:
+                        continue
+                    nxt_state = (nb, h, arm)
+                    nc = cost + elen + 0.6
+                    if nc < best.get(nxt_state, float("inf")):
+                        best[nxt_state] = nc
+                        parent[nxt_state] = (cur, ["push", box.name, wp, nb, h])
+                        heapq.heappush(pq, (nc, counter, nxt_state))
+                        counter += 1
+
+    if best_total is None:
+        return None
+    return best_total[1], best_total[2]
+
+
+def _choose_box_mode(layout: Layout, box: BoxState, mode: Mode) -> Literal["grasp", "push"]:
+    if mode in ("grasp", "push"):
+        return mode
+    # Physics-aware automatic selection:
+    # - fragile or slippery boxes prefer grasp (if within gripper payload mass)
+    # - boxes heavier than max_grasp_mass MUST be pushed
+    # - boxes whose sliding friction exceeds max_push_force MUST be grasped
+    rb = layout.robot
+    req_push = box.mu * box.mass * 9.81
+    can_push = req_push <= rb.max_push_force
+    can_grasp = box.mass <= rb.max_grasp_mass
+    if (box.fragile or box.mu < 0.35) and can_grasp:
+        return "grasp"
+    if not can_grasp and can_push:
+        return "push"
+    if not can_push and can_grasp:
+        return "grasp"
+    return "grasp" if can_grasp else "push"
+
+
+def _clear_blocker(
+    layout: Layout,
+    adj: dict[str, list[tuple[str, str, float, float]]],
+    state: PDDLState,
+    blocker: BoxState,
+    goal_wps: set[str],
+    *,
+    no_turn: set[str],
+    no_turn_arm: set[str],
+    respect_arm_turn: bool,
+    mode: Mode,
+) -> tuple[list[list[str]], PDDLState] | None:
+    """Move a doorway-blocking box out of its doorway onto a clear off-path waypoint."""
+    b_wp = state.obj_at[blocker.name]
+    wp_map = {w.name: w for w in layout.waypoints}
+    # Prefer spots/zones/alcoves first (off the main doorway-to-center axis), then room centers not in goal_wps
+    candidates = [
+        w.name
+        for w in layout.waypoints
+        if w.name != b_wp
+        and w.kind in ("spot", "zone", "alcove", "room-center")
+        and w.name not in goal_wps
+    ]
+    bx, by = wp_map[b_wp].x, wp_map[b_wp].y
+    kind_rank = {"spot": 0, "zone": 0, "alcove": 1, "room-center": 2}
+    candidates.sort(key=lambda n: (kind_rank.get(wp_map[n].kind, 3), math.hypot(wp_map[n].x - bx, wp_map[n].y - by)))
+
+    chosen = _choose_box_mode(layout, blocker, mode)
+    order = [chosen, "push" if chosen == "grasp" else "grasp"] if mode == "auto" else [chosen]
+    for m in order:
+        for dst in candidates[:8]:
+            fn = _transport_box_push if m == "push" else _transport_box_grasp
+            res = fn(
+                adj,
+                state,
+                blocker,
+                dst,
+                no_turn=no_turn,
+                no_turn_arm=no_turn_arm,
+                blocked_wps=set(),
+                respect_arm_turn=respect_arm_turn,
+                respect_door_width=False,  # blocker is already inside the door and sized to fit out
+                margin=layout.robot.margin,
+            )
+            if res is not None:
+                return res
+    return None
+
+
+def solve_symbolic(
+    layout: Layout,
+    *,
+    mode: Mode = "auto",
+    respect_arm_turn: bool = True,
+    respect_blockers: bool = True,
+    respect_door_width: bool = True,
+) -> list[list[str]] | None:
+    """Generate a PDDL plan under the chosen physical awareness knobs."""
+    problem = layout_to_symbolic(layout)
+    adj = _build_adj(layout)
+    state = initial_state(problem)
+    no_turn = set(layout.no_turn)
+    no_turn_arm = set(layout.no_turn_arm)
+    plan: list[list[str]] = []
+
+    box_goals = [a for a in layout.goal.atoms if a.kind == "box_at"]
+    robot_goals = [a for a in layout.goal.atoms if a.kind == "robot_at"]
+    goal_wps = {a.waypoint for a in layout.goal.atoms}
+
+    # 1. Clear any doorway blocker if respect_blockers is on and it isn't itself a box_goal
+    goal_box_names = {a.object for a in box_goals}
+    if respect_blockers:
+        for b in layout.state.boxes:
+            if b.blocking and b.name not in goal_box_names:
+                cleared = _clear_blocker(
+                    layout,
+                    adj,
+                    state,
+                    b,
+                    goal_wps,
+                    no_turn=no_turn,
+                    no_turn_arm=no_turn_arm,
+                    respect_arm_turn=respect_arm_turn,
+                    mode=mode,
+                )
+                if cleared is not None:
+                    acts, state = cleared
+                    plan.extend(acts)
+
+    # 2. Relocate each goal box
+    for atom in box_goals:
+        assert atom.object is not None
+        box = layout.state.box(atom.object)
+        other_boxes = {state.obj_at[b.name] for b in layout.state.boxes if b.name != box.name} if respect_blockers else set()
+        chosen = _choose_box_mode(layout, box, mode)
+        modes_to_try = [chosen, "push" if chosen == "grasp" else "grasp"] if mode == "auto" else [chosen]
+        moved = None
+        for m in modes_to_try:
+            fn = _transport_box_push if m == "push" else _transport_box_grasp
+            moved = fn(
+                adj,
+                state,
+                box,
+                atom.waypoint,
+                no_turn=no_turn,
+                no_turn_arm=no_turn_arm,
+                blocked_wps=other_boxes,
+                respect_arm_turn=respect_arm_turn,
+                respect_door_width=respect_door_width,
+                margin=layout.robot.margin,
+            )
+            if moved is not None:
+                break
+        if moved is None:
+            return None
+        acts, state = moved
+        plan.extend(acts)
+
+    # 3. Move robot to robot_at goal (if any)
+    for atom in robot_goals:
+        occupied = {state.obj_at[b.name] for b in layout.state.boxes} if respect_blockers else set()
+        moved = _move_robot_only(
+            adj,
+            state,
+            atom.waypoint,
+            no_turn=no_turn,
+            no_turn_arm=no_turn_arm,
+            blocked_wps=occupied,
+            respect_arm_turn=respect_arm_turn,
+        )
+        if moved is None:
+            return None
+        acts, state = moved
+        plan.extend(acts)
+
+    val = validate_plan(problem, plan)
+    if not val.ok:
+        return None
+    return plan
+
+
+def naive_plan(layout: Layout) -> list[list[str]]:
+    """Purely symbolic baseline: ignores blockers, no_turn_arm, narrow doors, and box physics."""
+    plan = solve_symbolic(
+        layout,
+        mode="grasp",
+        respect_arm_turn=False,
+        respect_blockers=False,
+        respect_door_width=False,
+    )
+    if plan is None:
+        plan = solve_symbolic(
+            layout,
+            mode="push",
+            respect_arm_turn=False,
+            respect_blockers=False,
+            respect_door_width=False,
+        )
+    return plan or []
+
+
+def candidate_plans(layout: Layout) -> list[tuple[str, list[list[str]]]]:
+    """Generate deduplicated candidate PDDL plans covering both physics-aware and naive strategies."""
+    specs = [
+        ("auto_full", dict(mode="auto", respect_arm_turn=True, respect_blockers=True, respect_door_width=True)),
+        ("grasp_safe", dict(mode="grasp", respect_arm_turn=True, respect_blockers=True, respect_door_width=True)),
+        ("push_safe", dict(mode="push", respect_arm_turn=True, respect_blockers=True, respect_door_width=True)),
+        ("grasp_naive", dict(mode="grasp", respect_arm_turn=False, respect_blockers=False, respect_door_width=False)),
+        ("push_naive", dict(mode="push", respect_arm_turn=False, respect_blockers=False, respect_door_width=False)),
+        ("grasp_no_arm_check", dict(mode="grasp", respect_arm_turn=False, respect_blockers=True, respect_door_width=False)),
+        ("push_no_arm_check", dict(mode="push", respect_arm_turn=False, respect_blockers=True, respect_door_width=False)),
+    ]
+    seen: set[str] = set()
+    out: list[tuple[str, list[list[str]]]] = []
+    for tag, kw in specs:
+        p = solve_symbolic(layout, **kw)
+        if not p:
+            continue
+        key = "\n".join(" ".join(a) for a in p)
+        if key not in seen:
+            seen.add(key)
+            out.append((tag, p))
+    return out
+
+
+def plan_to_cot(problem: SymbolicProblem, plan: list[list[str]], *, strategy: str | None = None) -> str:
+    """Render a verified PDDL plan as `<reasoning>...</reasoning>\\n<plan>...</plan>`."""
+    val = validate_plan(problem, plan)
+    init = initial_state(problem)
+    goal_str = ", ".join(f"({' '.join(g)})" for g in problem.goal)
+    lines = [
+        "<reasoning>",
+        f"1. Goal: {goal_str}. Initial state: {init.summary()}.",
+    ]
+    if strategy:
+        lines.append(f"2. Strategy: {strategy}")
+        step_num = 3
     else:
-        actions.extend(tail)
-        actions.append(DoneAction(action="done"))
-    return actions
+        obj_notes = []
+        for o in problem.objects:
+            lbls = "/".join(o.labels) if o.labels else "standard"
+            obj_notes.append(f"{o.name}({lbls}@{o.loc})")
+        nt_note = ", ".join(problem.no_turn) if problem.no_turn else "none"
+        lines.append(
+            f"2. Strategy: Objects [{', '.join(obj_notes)}]; no-turn=[{nt_note}]. "
+            "Respect physical clearance, stow arm before tight turns, clear doorway blockers, "
+            "and use grasp/pull or push appropriately."
+        )
+        step_num = 3
 
+    for act, st in val.trace:
+        act_str = " ".join(act)
+        held = f", holding={','.join(sorted(st.holding))}" if st.holding else ""
+        lines.append(f"{step_num}. {act_str} -> robot@{st.robot_at} ({st.facing}, arm={st.arm_at}{held}).")
+        step_num += 1
 
-def _box_location(layout: Layout, box) -> str:
-    if box.blocking:
-        return f"door:{box.blocking}"
-    room = containing_room(layout, box.pose.x, box.pose.y)
-    return room or "outside"
-
-
-def _blocked_map(names: list[str], locs: tuple[str, ...]) -> dict[str, str]:
-    blocked = {}
-    for name, loc in zip(names, locs):
-        if loc.startswith("door:"):
-            blocked[loc.split(":", 1)[1]] = name
-    return blocked
-
-
-def _reachable(layout: Layout, room: str, blocked: dict[str, str]) -> set[str]:
-    graph = layout.adjacency()
-    seen = set()
-    stack = [room]
-    while stack:
-        node = stack.pop()
-        if node in seen:
-            continue
-        seen.add(node)
-        for door in layout.doorways:
-            if door.name in blocked:
-                continue
-            if door.room_a == node and door.room_b not in seen:
-                stack.append(door.room_b)
-            elif door.room_b == node and door.room_a not in seen:
-                stack.append(door.room_a)
-    _ = graph
-    return seen
-
-
-def _successors(layout: Layout, names: list[str], state: tuple, goals: list):
-    robot, locs = state
-    blocked = _blocked_map(names, locs)
-    reach = _reachable(layout, robot, blocked)
-    # Navigate anywhere the open doors allow. One action crosses several rooms.
-    for room in sorted(reach):
-        if room == robot:
-            continue
-        action = NavigateAction(action="navigate", region=room)
-        yield action, (room, locs)
-    loc = dict(zip(names, locs))
-    for index, name in enumerate(names):
-        where = locs[index]
-        if _frozen(name, where, goals):
-            continue
-        if where.startswith("door:"):
-            door = layout.doorway(where.split(":", 1)[1])
-            for target, approach in ((door.room_a, door.room_b), (door.room_b, door.room_a)):
-                if approach not in reach:
-                    continue
-                yield _move_box(names, locs, index, target, robot_room=target), (
-                    target,
-                    _replaced(locs, index, target),
-                )
-        else:
-            if where not in reach:
-                continue
-            for door in layout.doorways:
-                if door.name in blocked:
-                    continue
-                if where not in (door.room_a, door.room_b):
-                    continue
-                target = door.other(where)
-                yield _move_box(names, locs, index, target, robot_room=target), (
-                    target,
-                    _replaced(locs, index, target),
-                )
-    _ = loc
-
-
-def _move_box(names, locs, index, target, robot_room):
-    return PushAction(action="push", box=names[index], target_region=target)
-
-
-def _replaced(locs: tuple[str, ...], index: int, value: str) -> tuple[str, ...]:
-    seq = list(locs)
-    seq[index] = value
-    return tuple(seq)
-
-
-def _frozen(name: str, where: str, goals: list) -> bool:
-    mentioned = False
-    for atom in goals:
-        if atom.kind == "box_in_room" and atom.object == name:
-            mentioned = True
-            if where != atom.room:
-                return False
-    # A blocker with no goal is not frozen: someone may need that doorway.
-    if where.startswith("door:"):
-        return False
-    if not mentioned:
-        return True
-    return True
-
-
-def _reconstruct(parent: dict, state: tuple) -> list:
-    actions = []
-    cursor = state
-    while parent[cursor] is not None:
-        prev, action = parent[cursor]
-        actions.append(action)
-        cursor = prev
-    actions.reverse()
-    actions.append(DoneAction(action="done"))
-    return actions
+    lines.append(f"{step_num}. Check: all preconditions and goal ({goal_str}) hold.")
+    lines.append("</reasoning>")
+    lines.append("<plan>")
+    for act in plan:
+        lines.append("(" + " ".join(act) + ")")
+    lines.append("</plan>")
+    return "\n".join(lines)
