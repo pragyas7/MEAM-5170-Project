@@ -22,6 +22,8 @@ def main() -> None:
     ap.add_argument("--robot-config", default="configs/robot_default.json")
     ap.add_argument("--out", default="data/out/train_A.labeled.jsonl")
     ap.add_argument("--reveal-narrow", action="store_true")
+    ap.add_argument("--symbolic-n", type=int, default=0, help="Extra Stage-0 symbolic+repair layouts (no MuJoCo)")
+    ap.add_argument("--no-augment", action="store_true", help="Disable renamed-graph & repair SFT augmentations")
     ap.add_argument("--progress-every", type=int, default=20)
     args = ap.parse_args()
 
@@ -32,6 +34,8 @@ def main() -> None:
         args.out,
         robot=robot,
         reveal_narrow=args.reveal_narrow,
+        augment=not args.no_augment,
+        symbolic_n=args.symbolic_n,
         progress_every=args.progress_every,
     )
     print(json.dumps(summary, indent=2))

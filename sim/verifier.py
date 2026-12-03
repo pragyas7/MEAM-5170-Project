@@ -62,10 +62,19 @@ class RolloutResult:
         act_str = ""
         if self.failed_step is not None and 0 <= self.failed_step < len(self.plan):
             act_str = " (" + " ".join(self.plan[self.failed_step]) + ")"
+        hint = ""
+        if self.failure_reason == "fragile_damage" or self.failure_reason == "slip_drift" or self.failure_reason == "push_force_exceeded":
+            hint = "\nHint: switch from push to (grasp ...) and carry/pull the box instead."
+        elif self.failure_reason == "grasp_too_heavy":
+            hint = "\nHint: box exceeds gripper payload limit; use (close-hand) + (push ...) instead of grasp."
+        elif self.failure_reason == "arm_collision":
+            hint = "\nHint: stow the arm with (move-arm extended-low stowed) or back into an open room center before turning."
+        elif self.failure_reason == "box_collision":
+            hint = "\nHint: move the blocking box out of the path to a side waypoint and retreat before passing."
         return (
             f"Failure type: {self.failure_reason}\n"
             f"Failed step: {self.failed_step}{act_str}\n"
-            f"Details: {self.message}"
+            f"Details: {self.message}{hint}"
         )
 
     def to_dict(self) -> dict:

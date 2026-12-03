@@ -145,7 +145,7 @@ def build_mjcf(layout: Layout, sim_cfg: SimConfig | None = None) -> str:
             hcx, hcy = leaf_len - 0.07, 0.0
         door_bodies.append(
             f'    <body name="door_{escape(d.name)}" pos="{hx:.4f} {hy:.4f} 0">\n'
-            f'      <joint name="jnt_door_{escape(d.name)}" type="hinge" axis="0 0 1" limited="true" range="-1.48 1.48" ref="0" damping="2.5"/>\n'
+            f'      <joint name="jnt_door_{escape(d.name)}" type="hinge" axis="0 0 1" limited="true" range="-1.56 1.56" ref="0" damping="2.5"/>\n'
             f'      <geom name="geom_door_{escape(d.name)}" type="box" pos="{lcx:.4f} {lcy:.4f} {half_h:.4f}" '
             f'size="{lsx:.4f} {lsy:.4f} {half_h:.4f}" mass="3.5" rgba="0.58 0.38 0.22 1" '
             f'contype="1" conaffinity="1" friction="0.4 0.005 0.0001"/>\n'
@@ -155,7 +155,7 @@ def build_mjcf(layout: Layout, sim_cfg: SimConfig | None = None) -> str:
         )
         door_actuators.append(
             f'    <position name="act_door_{escape(d.name)}" joint="jnt_door_{escape(d.name)}" '
-            f'kp="45" kv="7" ctrlrange="-1.46 1.46" forcerange="-35 35"/>'
+            f'kp="45" kv="7" ctrlrange="-1.55 1.55" forcerange="-35 35"/>'
         )
 
     # Dynamic boxes
@@ -261,13 +261,13 @@ def build_mjcf(layout: Layout, sim_cfg: SimConfig | None = None) -> str:
                 rgba="0.24 0.28 0.34 1" contype="1" conaffinity="1"/>
 
           <body name="finger_left" pos="-0.01 0.09 0">
-            <joint name="jnt_finger_left" type="slide" axis="0 1 0" range="-0.075 0.10" damping="2.0"/>
+            <joint name="jnt_finger_left" type="slide" axis="0 1 0" range="-0.075 0.15" damping="2.0"/>
             <geom name="geom_finger_left" type="box" pos="-0.045 0 0"
                   size="0.045 0.014 0.032" mass="0.08"
                   rgba="0.92 0.56 0.16 1" contype="1" conaffinity="1" friction="1.0 0.01 0.001"/>
           </body>
           <body name="finger_right" pos="-0.01 -0.09 0">
-            <joint name="jnt_finger_right" type="slide" axis="0 -1 0" range="-0.075 0.10" damping="2.0"/>
+            <joint name="jnt_finger_right" type="slide" axis="0 -1 0" range="-0.075 0.15" damping="2.0"/>
             <geom name="geom_finger_right" type="box" pos="-0.045 0 0"
                   size="0.045 0.014 0.032" mass="0.08"
                   rgba="0.92 0.56 0.16 1" contype="1" conaffinity="1" friction="1.0 0.01 0.001"/>
@@ -298,8 +298,8 @@ def build_mjcf(layout: Layout, sim_cfg: SimConfig | None = None) -> str:
     <velocity name="act_wheel_right" joint="jnt_wheel_right" kv="24.0" forcerange="-45 45"/>
     <position name="act_arm_extend" joint="jnt_arm_extend" kp="800" kv="50" ctrlrange="0 {rb.arm_extra:.4f}" forcerange="-200 200"/>
     <position name="act_arm_lift" joint="jnt_arm_lift" kp="2200" kv="90" ctrlrange="0 0.06" forcerange="-350 350"/>
-    <position name="act_finger_left" joint="jnt_finger_left" kp="80" kv="8" ctrlrange="-0.075 0.10" forcerange="-25 25"/>
-    <position name="act_finger_right" joint="jnt_finger_right" kp="80" kv="8" ctrlrange="-0.075 0.10" forcerange="-25 25"/>
+    <position name="act_finger_left" joint="jnt_finger_left" kp="80" kv="8" ctrlrange="-0.075 0.15" forcerange="-25 25"/>
+    <position name="act_finger_right" joint="jnt_finger_right" kp="80" kv="8" ctrlrange="-0.075 0.15" forcerange="-25 25"/>
 {chr(10).join(door_actuators)}
   </actuator>
 </mujoco>

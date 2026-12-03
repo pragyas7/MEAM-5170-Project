@@ -1,7 +1,7 @@
 {
   "name": "E3",
   "split": "test_id",
-  "n": 32,
+  "n": 24,
   "planners": [
     "naive",
     "oracle",
@@ -23,5 +23,7 @@
     "B": "configs/robot_tight.json"
   },
   "output_dir": "results/e3",
+  "eval_batch_size": 6,
+  "max_tokens": 1024,
   "K": 3
 }

@@ -24,13 +24,18 @@ ROOT = Path(__file__).resolve().parents[1]
 DOMAIN_PATH = ROOT / "domain.pddl"
 DOMAIN_TEXT = DOMAIN_PATH.read_text()
 
-DOMAIN_NOTES = """Domain notes:
-- The world is a graph of waypoints placed at room centres (rK_c), on both sides of doorways (dK_a, dK_b) and at their centre (dK_m), at alcove mouths (aK_m) and inside alcoves (aK), at floor spots (sK) and at drop zones (zK). A robot and an object at the same waypoint are in contact range.
-- Headings are north, east, south, west. The gripper points in the robot's facing direction.
-- drive-forward follows an edge in the facing direction. drive-backward follows the edge in the opposite direction and keeps the heading. Held objects move with the robot.
-- turn rotates in place and is impossible at no-turn waypoints (listed in the problem).
-- push moves an object ahead of the robot (arm extended-low, hand closed, object not held). A pull is: grasp, then drive-backward.
-- open-hand also releases whatever is held. The object stays at the robot's waypoint.
+DOMAIN_NOTES = """Domain notes & exact PDDL action signatures:
+- Waypoints: room centres (rK_c), doorway sides (dK_a, dK_b) and centre (dK_m), alcove mouths (aK_m) and interiors (aK), floor spots (sK), drop zones (zK). Robot and object at the same waypoint are in contact range.
+- Headings: north, east, south, west. Arm configs: stowed, extended-low.
+- Actions (exact argument counts):
+  (turn loc cur_h new_h)                  ; 3 args — impossible at [no-turn] locs
+  (drive-forward a b facing_h)            ; 3 args — follows directed edge facing_h->b; carried obj rides along
+  (drive-backward a b facing_h opp_h)     ; 4 args — moves a->b in opp_h while keeping facing_h; carried obj rides along
+  (move-arm from_cfg to_cfg)              ; 2 args — stowed <-> extended-low
+  (close-hand) / (open-hand)              ; 0 args — open-hand releases any held object at robot's waypoint
+  (grasp obj loc)                         ; 2 args — needs arm extended-low, hand open, both at loc
+  (push obj a b facing_h)                 ; 4 args — needs arm extended-low, hand closed, not holding obj
+- Pull = grasp, then drive-backward along opposite edges.
 """
 
 OUTPUT_FORMAT_COT = """Output format (exactly):
@@ -163,7 +168,7 @@ def build_messages(
         f"## Your task\n{_problem_block(sc['description'], sc['pddl_problem'])}\n\nWrite the <reasoning> and <plan> now."
     )
     msgs = [{"role": "user", "content": "\n\n".join(parts)}]
-    for h in history or []:
+    for h in (history or [])[-2:]:
         msgs.append({"role": "assistant", "content": h["response"]})
         msgs.append(
             {

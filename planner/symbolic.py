@@ -130,6 +130,9 @@ def _move_robot_only(
                 continue
             if nb in blocked_wps and nb != target_wp:
                 continue
+            # If a dropped box sits at `state.robot_at` ahead of `state.facing`, only retreat opposite `state.facing`
+            if wp == state.robot_at and wp in blocked_wps and eh != OPPOSITE[state.facing]:
+                continue
             if eh == h:
                 nxt_state = (nb, h, arm, closed)
                 nc = cost + elen + 0.5 + arm_penalty
@@ -170,6 +173,7 @@ def _transport_box_grasp(
     respect_door_width: bool,
     margin: float,
     door_edges: dict[tuple[str, str], str] | None = None,
+    alcoves: set[str] | None = None,
 ) -> tuple[list[list[str]], PDDLState] | None:
     """Grasp `box` at its current waypoint, drive/pull to `target_wp`, then release."""
     src = state.obj_at[box.name]
@@ -243,13 +247,15 @@ def _transport_box_grasp(
                 break
 
             # Turn while holding: forbidden at no_turn AND (if respect_arm_turn) no_turn_arm!
+            # Prefer backing into a room center before turning so swept carried boxes never clip side walls.
             can_turn_here = wp not in no_turn and (not respect_arm_turn or wp not in no_turn_arm)
             if can_turn_here:
+                t_cost = 1.15 if wp.endswith("_c") else 3.2
                 for nh in HEADINGS:
                     if nh == h:
                         continue
                     nxt_state = (wp, nh)
-                    nc = cost + 1.2
+                    nc = cost + t_cost
                     if nc < best.get(nxt_state, float("inf")):
                         best[nxt_state] = nc
                         parent[nxt_state] = (cur, ["turn", wp, h, nh])
@@ -265,15 +271,24 @@ def _transport_box_grasp(
                     continue
                 if respect_door_width and min_w < _box_width_for_heading(box, eh) + 2.0 * margin:
                     continue
+                # Avoid carrying a box onto an intermediate waypoint whose forward neighbor <= 1.05 m holds another box
+                nose_blocked = (
+                    nb != target_wp
+                    and any(nn in blocked_wps and nl < 1.05 for nn, nh2, nl, _ in adj[nb] if nh2 == h)
+                )
+                extra_fwd = 4.0 if nose_blocked else 0.0
                 if eh == h:
                     nxt_state = (nb, h)
-                    nc = cost + elen + 0.6
+                    nc = cost + elen + 0.6 + extra_fwd
                     if nc < best.get(nxt_state, float("inf")):
                         best[nxt_state] = nc
                         parent[nxt_state] = (cur, ["drive-forward", wp, nb, h])
                         heapq.heappush(pq, (nc, counter, nxt_state))
                         counter += 1
                 elif eh == opp:
+                    # Never back rear-first into a dead-end alcove while holding a box ahead (hits back wall)
+                    if alcoves and nb in alcoves:
+                        continue
                     nxt_state = (nb, h)
                     nc = cost + elen + 0.7
                     if nc < best.get(nxt_state, float("inf")):
@@ -300,6 +315,7 @@ def _transport_box_push(
     respect_door_width: bool,
     margin: float,
     door_edges: dict[tuple[str, str], str] | None = None,
+    alcoves: set[str] | None = None,
 ) -> tuple[list[list[str]], PDDLState] | None:
     """Push `box` from its current waypoint to `target_wp` (stowing arm before turns if needed)."""
     src = state.obj_at[box.name]
@@ -564,17 +580,14 @@ def _solve_box_sequence(
     state = init_state.copy()
     plan: list[list[str]] = []
     door_edges = _door_edges(layout)
+    alcoves = {w.name for w in layout.waypoints if w.kind == "alcove"}
 
     def try_transport(cur_state: PDDLState, box: BoxState, dst: str, blocked: set[str]):
         chosen = _choose_box_mode(layout, box, mode)
         modes_to_try = [chosen, "push" if chosen == "grasp" else "grasp"] if mode == "auto" else [chosen]
         for m in modes_to_try:
             fn = _transport_box_push if m == "push" else _transport_box_grasp
-            moved = fn(
-                adj,
-                cur_state,
-                box,
-                dst,
+            kw = dict(
                 no_turn=no_turn,
                 no_turn_arm=no_turn_arm,
                 blocked_wps=blocked,
@@ -583,6 +596,9 @@ def _solve_box_sequence(
                 margin=layout.robot.margin,
                 door_edges=door_edges,
             )
+            if m == "grasp":
+                kw["alcoves"] = alcoves
+            moved = fn(adj, cur_state, box, dst, **kw)
             if moved is not None:
                 return moved
         return None
@@ -624,6 +640,7 @@ def _solve_box_sequence(
 
     for atom in robot_goals:
         occupied = {state.obj_at[b.name] for b in layout.state.boxes} if respect_blockers else set()
+        # Avoid driving forward directly through the box just released at `state.robot_at`
         moved = _move_robot_only(
             adj,
             state,
@@ -648,6 +665,7 @@ def solve_symbolic(
     respect_arm_turn: bool = True,
     respect_blockers: bool = True,
     respect_door_width: bool = True,
+    reverse_box_order: bool = False,
 ) -> list[list[str]] | None:
     """Generate a PDDL plan under the chosen physical awareness knobs."""
     problem = layout_to_symbolic(layout)
@@ -658,6 +676,8 @@ def solve_symbolic(
     prefix: list[list[str]] = []
 
     box_goals = [a for a in layout.goal.atoms if a.kind == "box_at"]
+    if reverse_box_order and len(box_goals) > 1:
+        box_goals = list(reversed(box_goals))
     robot_goals = [a for a in layout.goal.atoms if a.kind == "robot_at"]
     goal_wps = {a.waypoint for a in layout.goal.atoms}
 
@@ -683,7 +703,10 @@ def solve_symbolic(
                     prefix.extend(acts)
 
     # 2. Relocate each goal box (trying box-goal permutations when multiple boxes exist) + robot goals
-    orders = list(itertools.permutations(box_goals)) if (len(box_goals) > 1 and respect_blockers) else [tuple(box_goals)]
+    if reverse_box_order and len(box_goals) > 1:
+        orders = [tuple(box_goals)]
+    else:
+        orders = list(itertools.permutations(box_goals)) if (len(box_goals) > 1 and respect_blockers) else [tuple(box_goals)]
     best_tail: list[list[str]] | None = None
     for order in orders:
         tail = _solve_box_sequence(
@@ -742,6 +765,8 @@ def candidate_plans(layout: Layout) -> list[tuple[str, list[list[str]]]]:
         ("grasp_no_arm_check", dict(mode="grasp", respect_arm_turn=False, respect_blockers=True, respect_door_width=False)),
         ("push_no_arm_check", dict(mode="push", respect_arm_turn=False, respect_blockers=True, respect_door_width=False)),
     ]
+    if sum(1 for a in layout.goal.atoms if a.kind == "box_at") > 1:
+        specs.insert(1, ("auto_rev", dict(mode="auto", respect_arm_turn=True, respect_blockers=True, respect_door_width=True, reverse_box_order=True)))
     seen: set[str] = set()
     out: list[tuple[str, list[list[str]]]] = []
     for tag, kw in specs:

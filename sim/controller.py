@@ -90,7 +90,7 @@ class MuJoCoController:
             aid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, f"act_door_{dname}")
             gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"geom_door_{dname}")
             adr = int(model.jnt_qposadr[jid])
-            ang0 = 1.42 * (1 if d.swing_dir >= 0 else -1) if d.door_open else 0.0
+            ang0 = 1.52 * (1 if d.swing_dir >= 0 else -1) if d.door_open else 0.0
             self.door_act_ids[dname] = aid
             self.door_qpos_adr[dname] = adr
             self.door_targets[dname] = ang0
@@ -263,7 +263,15 @@ class MuJoCoController:
 
     def _edge_near_door(self, a: str, b: str) -> bool:
         wa, wb = self.wp_map[a], self.wp_map[b]
-        return wa.kind == "door-mid" or wb.kind == "door-mid"
+        if wa.kind == "door-mid" or wb.kind == "door-mid":
+            return True
+        for d in self.layout.doorways:
+            mx, my = d.center
+            if d.axis == "x" and abs(wa.y - my) < 0.1 and abs(wb.y - my) < 0.1 and min(wa.x, wb.x) < mx < max(wa.x, wb.x):
+                return True
+            if d.axis == "y" and abs(wa.x - mx) < 0.1 and abs(wb.x - mx) < 0.1 and min(wa.y, wb.y) < my < max(wa.y, wb.y):
+                return True
+        return False
 
     def _box_near_wp(self, wp_name: str, *, exclude: set[str] | None = None) -> str | None:
         wp = self.wp_map[wp_name]
@@ -304,7 +312,7 @@ class MuJoCoController:
         start = self.arm_target
         dur = 0.55
         steps = max(10, int(round(dur / self.cfg.timestep)))
-        front_box = self._box_in_front() if c2 == "extended-low" else None
+        front_box = self._box_in_front()
         _, _, th0 = self.robot_pose()
         # Hold strict cardinal heading gently so arm extension never twists the base
         hold_th = round(th0 / (0.5 * math.pi)) * (0.5 * math.pi)
@@ -454,9 +462,9 @@ class MuJoCoController:
         # Swing away from robot's approach side so the open leaf clears both robot and doorway
         dx, dy = wp_b.x - wp_a.x, wp_b.y - wp_a.y
         if door.axis == "x":
-            target_ang = -1.42 if dx >= 0 else 1.42
+            target_ang = -1.52 if dx >= 0 else 1.52
         else:
-            target_ang = 1.42 if dy >= 0 else -1.42
+            target_ang = 1.52 if dy >= 0 else -1.52
 
         prev_arm = self.arm_target
         reach_arm = min(self.rb.arm_extra, 0.16)
@@ -607,10 +615,10 @@ class MuJoCoController:
 
         # Pre-align heading cleanly onto target_th before entering a tight passage or moving a held box
         if tight_passage or self.held_box is not None:
-            for _ in range(60):
+            for _ in range(90):
                 _, _, th_pre = self.robot_pose()
                 e_pre = _wrap(target_th - th_pre)
-                if abs(e_pre) < 0.015:
+                if abs(e_pre) < 0.012:
                     break
                 cost += self._step_sim(0.0, max(-self.rb.w_max, min(self.rb.w_max, 4.5 * e_pre)))
 
@@ -632,19 +640,19 @@ class MuJoCoController:
             elif tight_passage:
                 lat_tol = 0.03
             elif wp_b.kind in ("door-approach", "alcove-mouth"):
-                lat_tol = 0.015
+                lat_tol = 0.025
             else:
                 lat_tol = 0.05
             reached = (dist < 0.03) or (abs(along) < 0.035 and abs(lat) < lat_tol) or (
-                wp_b.kind not in ("door-approach", "alcove-mouth") and along <= 0.015 and abs(lat) < min(0.08, lat_tol + 0.03)
+                along <= 0.015 and abs(lat) < min(0.08, lat_tol + 0.035)
             )
             if reached:
-                # Brake smoothly and snap final heading cleanly onto target_th (< 0.6 deg) before returning
+                # Brake smoothly and snap final heading cleanly onto target_th (< 0.5 deg) before returning
                 for k_settle in range(140):
                     _, _, th_f = self.robot_pose()
                     e_th = _wrap(target_th - th_f)
                     spd = math.hypot(float(self.data.qvel[0]), float(self.data.qvel[1]))
-                    if abs(e_th) < 0.01 and spd < 0.02 and k_settle >= 8:
+                    if abs(e_th) < 0.008 and spd < 0.02 and k_settle >= 8:
                         break
                     cost += self._step_sim(0.0, max(-self.rb.w_max, min(self.rb.w_max, 4.5 * e_th)))
                 self._step_sim(0.0, 0.0)
@@ -653,8 +661,6 @@ class MuJoCoController:
             if backward:
                 speed = min(v_cap, max(0.12, 2.0 * abs(along)))
                 v_cmd = -math.copysign(speed, along)
-                # Keep straight inside tight passages when carrying a box (pivoting swings the cantilevered box into jambs),
-                # and center gently on open segments so multi-step pulls never accumulate lateral drift.
                 if tight_passage and self.held_box is not None:
                     desired_th = target_th
                 else:
@@ -662,7 +668,7 @@ class MuJoCoController:
                     desired_th = target_th + max(-0.10, min(0.10, lat_gain * lat * (1.0 if along >= 0 else -1.0)))
                 w_cmd = max(-self.rb.w_max, min(self.rb.w_max, 5.0 * _wrap(desired_th - th)))
             else:
-                if abs(lat) > 0.03 and not tight_passage and dist > 0.08:
+                if abs(lat) > 0.03 and not tight_passage and along > 0.20:
                     aim_th = math.atan2(ey, ex)
                     err_aim = _wrap(aim_th - th)
                     v_cmd = min(v_cap, max(0.08, 1.6 * dist * max(0.0, math.cos(err_aim))))
@@ -675,7 +681,8 @@ class MuJoCoController:
                 else:
                     speed = min(v_cap, max(0.12, 2.0 * abs(along)))
                     v_cmd = math.copysign(speed, along)
-                    desired_th = target_th + max(-0.18, min(0.18, 1.0 * lat * (1.0 if along >= 0 else -1.0)))
+                    max_ang = 0.06 if tight_passage else 0.18
+                    desired_th = target_th + max(-max_ang, min(max_ang, 1.0 * lat * (1.0 if along >= 0 else -1.0)))
                     w_cmd = max(-self.rb.w_max, min(self.rb.w_max, 5.0 * _wrap(desired_th - th)))
             cost += self._step_sim(v_cmd, w_cmd)
 
@@ -742,9 +749,15 @@ class MuJoCoController:
         self.hand_open = False
         self.finger_target = -0.01
         cost = 0.0
-        for _ in range(25):
+        for _ in range(40):
             _, _, th_now = self.robot_pose()
-            w_hold = max(-self.rb.w_max, min(self.rb.w_max, 4.5 * _wrap(cardinal_th - th_now)))
+            err_g = _wrap(cardinal_th - th_now)
+            if abs(err_g) < 0.006:
+                break
+            raw_wg = 4.5 * err_g
+            if abs(raw_wg) < 0.25 and abs(err_g) > 0.015:
+                raw_wg = math.copysign(0.25, err_g)
+            w_hold = max(-self.rb.w_max, min(self.rb.w_max, raw_wg))
             cost += self._step_sim(0.0, w_hold)
 
         # Configure MuJoCo weld: parallel jaws square the box cleanly to nearest 90 deg relative to palm

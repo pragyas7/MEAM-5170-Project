@@ -48,13 +48,15 @@ def test_repair_loop_recovers_after_failed_attempt():
 
 def test_dataset_generation_writes_sft_and_dpo(tmp_path: Path):
     out = tmp_path / "mini.labeled.jsonl"
-    summary = generate_dataset("train", 6, out, progress_every=0)
+    summary = generate_dataset("train", 6, out, symbolic_n=6, progress_every=0)
     assert summary["layouts"] == 6
-    assert summary["sft_examples"] >= 1
+    assert summary["sft_examples"] >= 6
     sft_rows = [json.loads(l) for l in Path(summary["files"]["sft"]).read_text().splitlines() if l.strip()]
     assert [m["role"] for m in sft_rows[0]["messages"]] == ["system", "user", "assistant"]
     assert "<reasoning>" in sft_rows[0]["messages"][-1]["content"]
     assert "<plan>" in sft_rows[0]["messages"][-1]["content"]
+    assert any(len(r["messages"]) == 5 for r in sft_rows), "Expected multi-turn repair SFT rows"
+    assert any(r.get("tag", "").endswith("_renamed") or r.get("tag") == "symbolic_stage0" for r in sft_rows)
 
 
 def test_e3_shift_experiment_and_3d_render(tmp_path: Path):

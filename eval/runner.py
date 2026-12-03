@@ -25,6 +25,7 @@ from eval.plots import plot_failures, plot_planner_bars, plot_shift
 from planner.generate_plans import LLMError, build_client, build_messages, parse_response
 from planner.repair import run_llm_with_repair
 from planner.symbolic import candidate_plans, naive_plan
+from planner.validator import validate_plan
 from sim.config import SimConfig, load_robot_config
 from sim.verifier import RolloutResult, verify_plan_mujoco
 
@@ -132,6 +133,7 @@ def run_one(
             K=rounds,
             fewshot=False,  # Matches exact CoT SFT/DPO training prompt!
             physics_hint=True,
+            include_domain=False,
             reveal_narrow=reveal_narrow,
         )
 
@@ -160,8 +162,10 @@ def _run_batched_llm(
 ) -> list[RolloutResult]:
     """Run up to `K` rounds of batched LLM generation + parallel MuJoCo verification."""
     fewshot = not planner.startswith("tuned")
+    include_domain = not planner.startswith("tuned")
     rounds = K if (planner == "llm_repair" or planner.endswith("_repair")) else 1
     scs = [scenario_record(lay, reveal_narrow=reveal_narrow) for lay in layouts]
+    syms = [layout_to_symbolic(lay, reveal_narrow=reveal_narrow) for lay in layouts]
     histories: list[list[dict]] = [[] for _ in layouts]
     results: list[RolloutResult | None] = [None] * len(layouts)
     total_sim_calls = [0] * len(layouts)
@@ -180,12 +184,12 @@ def _run_batched_llm(
                 history=histories[idx] if histories[idx] else None,
                 fewshot=fewshot,
                 physics_hint=True,
-                include_domain=True,
+                include_domain=include_domain,
             )
             system = sys_p
             msgs_list.append(msgs)
 
-        cur_bs = batch_size if attempt == 1 else max(1, min(2, batch_size))
+        cur_bs = batch_size if attempt == 1 else max(1, min(4, batch_size))
         t_gen = time.perf_counter()
         outputs = client.complete_batch(system, msgs_list, batch_size=cur_bs)
         per_item_gen = (time.perf_counter() - t_gen) / max(1, len(active))
@@ -199,12 +203,17 @@ def _run_batched_llm(
             gen = parsed_list[pos]
             if gen["parse_errors"] or not gen["plan"]:
                 err_msg = "; ".join(gen["parse_errors"]) if gen["parse_errors"] else "empty <plan> block"
+                extra = ""
+                if gen["plan"]:
+                    v = validate_plan(syms[idx], gen["plan"])
+                    if not v.ok:
+                        extra = f"\n{v.message}"
                 res = RolloutResult(
                     success=False,
                     pddl_valid=False,
                     failure_reason="malformed_plan",
                     failed_step=0,
-                    message=f"Parse error: {err_msg}",
+                    message=f"Parse error: {err_msg}{extra}",
                     total_cost=0.0,
                     sim_time=0.0,
                     wall_time=(time.perf_counter() - t_starts[idx]) if attempt > 1 else per_item_gen,
@@ -260,7 +269,7 @@ def _run_split(
     out_dir.mkdir(parents=True, exist_ok=True)
     sim_cfg = SimConfig()
 
-    max_tokens = int(spec.get("max_tokens", 2048))
+    max_tokens = int(spec.get("max_tokens", 1024))
     base_client = None
     llm_err = None
     any_llm = False
@@ -331,7 +340,7 @@ def _run_split(
                     sim_cfg,
                     K=K,
                     client=client,
-                    batch_size=int(spec.get("eval_batch_size", 4)),
+                    batch_size=int(spec.get("eval_batch_size", 6)),
                 )
             else:
                 res_list = [run_one(lay, name, sim_cfg, K=K, client=client) for lay in layouts]

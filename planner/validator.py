@@ -276,6 +276,42 @@ def step_action(
     return None, f"unknown action {name!r}"
 
 
+def _state_guidance(
+    problem: SymbolicProblem,
+    state: PDDLState,
+    edges: set[tuple[str, str, str]],
+    no_turn: set[str],
+    door_edges: dict[tuple[str, str], str],
+    failed_act: list[str] | None = None,
+) -> str:
+    """Build concise, actionable PDDL state + legal next moves for feedback repair."""
+    loc = state.robot_at
+    opp = OPPOSITE.get(state.facing, "?")
+    out_edges = sorted((h, nb) for (a, nb, h) in edges if a == loc)
+    edge_txt = ", ".join(f"{h}->{nb}" for h, nb in out_edges) if out_edges else "none"
+    hints: list[str] = [
+        f"State before step: {state.summary()}",
+        f"Outgoing edges from {loc}: {edge_txt}",
+    ]
+    closed_here = {nb: door_edges[(loc, nb)] for _, nb in out_edges if (loc, nb) in door_edges and not state.door_open.get(door_edges[(loc, nb)], False)}
+    bwd_cands = [f"(drive-backward {loc} {nb} {state.facing} {opp})" for h, nb in out_edges if h == opp and nb not in closed_here]
+    fwd_cands = [f"(drive-forward {loc} {nb} {state.facing})" for h, nb in out_edges if h == state.facing and nb not in closed_here]
+    if failed_act:
+        op = failed_act[0]
+        if op == "drive-backward":
+            hints.append(
+                f"drive-backward takes 4 args (from to facing opp); currently at {loc} facing={state.facing} (opp={opp})"
+                + (f"; valid backward: {', '.join(bwd_cands)}" if bwd_cands else "")
+            )
+        elif op == "drive-forward" and fwd_cands:
+            hints.append(f"Valid drive-forward from {loc}: {', '.join(fwd_cands)}")
+        elif op == "turn" and loc in no_turn:
+            hints.append(f"{loc} is [no-turn]; use drive-backward instead of turning here" + (f": {', '.join(bwd_cands)}" if bwd_cands else ""))
+    if loc in no_turn and not (failed_act and failed_act[0] == "turn"):
+        hints.append(f"{loc} is [no-turn] (cannot turn here)")
+    return "\n".join(hints)
+
+
 def validate_plan(problem: SymbolicProblem, plan: list[list[str]]) -> ValidationResult:
     """Validate an entire PDDL plan against `problem` and check whether all goals hold."""
     state = initial_state(problem)
@@ -303,12 +339,13 @@ def validate_plan(problem: SymbolicProblem, plan: list[list[str]]) -> Validation
         nxt, err = step_action(problem, state, act, edges, locs, objs, no_turn, door_edges)
         if err is not None or nxt is None:
             act_str = "(" + " ".join(act) + ")"
+            guide = _state_guidance(problem, state, edges, no_turn, door_edges, failed_act=act)
             return ValidationResult(
                 ok=False,
                 goal_satisfied=False,
                 error="pddl_invalid",
                 failed_step=idx,
-                message=f"Step {idx} {act_str} invalid: {err}",
+                message=f"Step {idx} {act_str} invalid: {err}\n{guide}",
                 final_state=state,
                 trace=trace,
             )
@@ -317,12 +354,13 @@ def validate_plan(problem: SymbolicProblem, plan: list[list[str]]) -> Validation
 
     goal_ok, missing = check_goal(problem, state)
     if not goal_ok:
+        guide = _state_guidance(problem, state, edges, no_turn, door_edges)
         return ValidationResult(
             ok=False,
             goal_satisfied=False,
             error="goal_not_reached",
             failed_step=len(plan) - 1,
-            message="Plan is PDDL-valid at every step, but goals not reached: " + "; ".join(missing),
+            message="Plan is PDDL-valid at every step, but goals not reached: " + "; ".join(missing) + "\n" + guide,
             final_state=state,
             trace=trace,
         )

@@ -61,10 +61,15 @@ class SymbolicProblem(BaseModel):
         for wp in self.waypoints:
             tag = " [no-turn]" if wp.name in self.no_turn else ""
             lines.append(f"- {wp.name}: {wp.desc}{tag}")
-        lines.append("Edges (undirected; opposite direction also valid):")
+        lines.append("Edges (directed neighbors per waypoint):")
+        nbrs: dict[str, list[str]] = {w.name: [] for w in self.waypoints}
         for e in self.edges:
             ntag = " [narrow]" if (self.reveal_narrow and e.narrow) else ""
-            lines.append(f"- {e.a} --({e.heading})--> {e.b}{ntag}")
+            nbrs.setdefault(e.a, []).append(f"{e.heading}->{e.b}{ntag}")
+            nbrs.setdefault(e.b, []).append(f"{OPPOSITE[e.heading]}->{e.a}{ntag}")
+        for wp in self.waypoints:
+            adj_txt = ", ".join(nbrs.get(wp.name, [])) or "none"
+            lines.append(f"- {wp.name}: {adj_txt}")
         if self.no_turn:
             lines.append("No-turn waypoints: " + ", ".join(sorted(self.no_turn)))
         else:

@@ -5,8 +5,9 @@ import time
 from typing import Callable
 
 from env.models import Layout
-from env.pddl import scenario_record
+from env.pddl import layout_to_symbolic, scenario_record
 from planner.generate_plans import generate_plan
+from planner.validator import validate_plan
 
 
 def run_llm_with_repair(
@@ -22,6 +23,7 @@ def run_llm_with_repair(
 ):
     """Run up to `K` rounds of LLM CoT generation + MuJoCo verification with failure feedback."""
     sc = scenario_record(layout, reveal_narrow=reveal_narrow)
+    sym = layout_to_symbolic(layout, reveal_narrow=reveal_narrow)
     history: list[dict] = []
     t0 = time.perf_counter()
     total_sim_calls = 0
@@ -40,6 +42,11 @@ def run_llm_with_repair(
         last_raw = gen["raw"]
         if gen["parse_errors"] or not gen["plan"]:
             err_msg = "; ".join(gen["parse_errors"]) if gen["parse_errors"] else "empty <plan> block"
+            extra = ""
+            if gen["plan"]:
+                v = validate_plan(sym, gen["plan"])
+                if not v.ok:
+                    extra = f"\n{v.message}"
             from sim.verifier import RolloutResult
 
             last_result = RolloutResult(
@@ -47,7 +54,7 @@ def run_llm_with_repair(
                 pddl_valid=False,
                 failure_reason="malformed_plan",
                 failed_step=0,
-                message=f"Parse error: {err_msg}",
+                message=f"Parse error: {err_msg}{extra}",
                 total_cost=0.0,
                 sim_time=0.0,
                 wall_time=time.perf_counter() - t0,

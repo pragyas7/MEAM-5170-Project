@@ -20,13 +20,17 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
-from env.layout_generator import load_split
+from env.geometry import OPPOSITE
+from env.layout_generator import FAMILIES, GenConfig, generate_layout, load_split
 from env.models import Layout, RobotSpec
-from env.pddl import layout_to_symbolic, scenario_record
+from env.pddl import SymEdge, SymObject, SymWaypoint, SymbolicProblem, layout_to_symbolic, scenario_record
 from planner.generate_plans import build_messages
-from planner.symbolic import candidate_plans, plan_to_cot
+from planner.symbolic import candidate_plans, plan_to_cot, solve_symbolic
+from planner.validator import validate_plan
 from sim.config import SimConfig
 from sim.verifier import verify_plan_mujoco
+
+import random
 
 
 def write_scenarios(
@@ -60,17 +64,126 @@ def _strategy_note(tag: str, layout: Layout, cost: float) -> str:
     return "; ".join(parts) + f" (MuJoCo verified, cost={cost:.1f})."
 
 
-def _process_layout(task: tuple[Layout, str, SimConfig, bool]) -> dict:
-    lay, split, sim_cfg, reveal_narrow = task
-    sc = scenario_record(lay, reveal_narrow=reveal_narrow)
-    sym = layout_to_symbolic(lay, reveal_narrow=reveal_narrow)
+def _prompt_msgs_for_sym(sym: SymbolicProblem, sc_meta: dict) -> list[dict]:
+    rec = {
+        **sc_meta,
+        "description": sym.render_description(),
+        "pddl_problem": sym.render_pddl(),
+    }
     system, user_msgs = build_messages(
-        sc,
+        rec,
         fewshot=False,
         physics_hint=True,
-        include_domain=True,
+        include_domain=False,
     )
-    prompt_msgs = [{"role": "system", "content": system}, *user_msgs]
+    return [{"role": "system", "content": system}, *user_msgs]
+
+
+def _augment_renamed_symbolic(
+    sym: SymbolicProblem,
+    plan: list[list[str]],
+    rng: random.Random,
+    *,
+    tag_idx: int,
+) -> tuple[SymbolicProblem, list[list[str]]] | None:
+    """Create a graph-isomorphic renamed & edge-shuffled problem + plan (anti-overfitting)."""
+    wp_names = [w.name for w in sym.waypoints]
+    node_ids = [f"n{i}" for i in range(len(wp_names))]
+    rng.shuffle(node_ids)
+    wp_map = dict(zip(wp_names, node_ids))
+    obj_names = [o.name for o in sym.objects]
+    obj_ids = [f"item{i}" for i in range(len(obj_names))] if rng.random() < 0.5 else list(obj_names)
+    if obj_ids != obj_names:
+        rng.shuffle(obj_ids)
+    obj_map = dict(zip(obj_names, obj_ids))
+
+    new_wps = [SymWaypoint(name=wp_map[w.name], desc=w.desc) for w in sym.waypoints]
+    rng.shuffle(new_wps)
+    new_edges = []
+    for e in sym.edges:
+        if rng.random() < 0.5:
+            new_edges.append(SymEdge(a=wp_map[e.a], b=wp_map[e.b], heading=e.heading, narrow=e.narrow))
+        else:
+            new_edges.append(SymEdge(a=wp_map[e.b], b=wp_map[e.a], heading=OPPOSITE[e.heading], narrow=e.narrow))
+    rng.shuffle(new_edges)
+    new_nt = [wp_map[x] for x in sym.no_turn]
+    rng.shuffle(new_nt)
+    new_objs = [SymObject(name=obj_map[o.name], loc=wp_map[o.loc], labels=list(o.labels)) for o in sym.objects]
+    new_goal = [
+        ["obj-at", obj_map[g[1]], wp_map[g[2]]] if g[0] == "obj-at" else ["robot-at", wp_map[g[1]]]
+        for g in sym.goal
+    ]
+    new_sym = SymbolicProblem(
+        id=f"{sym.id}_aug{tag_idx}",
+        waypoints=new_wps,
+        edges=new_edges,
+        no_turn=new_nt,
+        objects=new_objs,
+        robot_loc=wp_map[sym.robot_loc],
+        heading=sym.heading,
+        goal=new_goal,
+        reveal_narrow=sym.reveal_narrow,
+    )
+    new_plan = [[obj_map.get(tok, wp_map.get(tok, tok)) for tok in act] for act in plan]
+    if not validate_plan(new_sym, new_plan).ok:
+        return None
+    return new_sym, new_plan
+
+
+def _corrupt_plan_for_repair(sym: SymbolicProblem, plan: list[list[str]], rng: random.Random) -> tuple[list[list[str]], str] | None:
+    """Inject a realistic 3B LLM PDDL error and return `(bad_plan, feedback_text)`."""
+    if len(plan) < 3:
+        return None
+    modes = []
+    bwd_idxs = [i for i, a in enumerate(plan) if a[0] == "drive-backward" and len(a) == 5]
+    if bwd_idxs:
+        modes.append("bwd_arity")
+    turn_idxs = [i for i, a in enumerate(plan) if a[0] == "turn"]
+    if turn_idxs:
+        modes.append("drop_turn")
+    arm_idxs = [i for i, a in enumerate(plan) if a[0] == "move-arm"]
+    if arm_idxs:
+        modes.append("drop_arm")
+    if len(plan) >= 4:
+        modes.append("truncate")
+    modes.append("wrong_heading")
+    rng.shuffle(modes)
+
+    for m in modes:
+        bad = [list(a) for a in plan]
+        if m == "bwd_arity" and bwd_idxs:
+            k = rng.choice(bwd_idxs)
+            bad[k] = bad[k][:4]  # classic 3-arg drive-backward error
+        elif m == "drop_turn" and turn_idxs:
+            del bad[rng.choice(turn_idxs)]
+        elif m == "drop_arm" and arm_idxs:
+            del bad[rng.choice(arm_idxs)]
+        elif m == "truncate":
+            bad = bad[: max(1, len(bad) - rng.randint(1, min(3, len(bad) - 1)))]
+        elif m == "wrong_heading":
+            fwd_idxs = [i for i, a in enumerate(bad) if a[0] == "drive-forward" and len(a) == 4]
+            if not fwd_idxs:
+                continue
+            k = rng.choice(fwd_idxs)
+            bad[k][3] = OPPOSITE[bad[k][3]]
+        res = validate_plan(sym, bad)
+        if not res.ok:
+            fb = f"Failure type: {res.error}\nFailed step: {res.failed_step}\nDetails: {res.message}"
+            return bad, fb
+    return None
+
+
+def _render_raw_plan_cot(plan: list[list[str]], note: str) -> str:
+    body = "\n".join("(" + " ".join(a) + ")" for a in plan)
+    return f"<reasoning>\n1. {note}\n</reasoning>\n<plan>\n{body}\n</plan>"
+
+
+def _process_layout(task: tuple[Layout, str, SimConfig, bool, bool]) -> dict:
+    lay, split, sim_cfg, reveal_narrow, augment = task
+    rng = random.Random(f"aug-{lay.seed}-{lay.idx}")
+    sc = scenario_record(lay, reveal_narrow=reveal_narrow)
+    sym = layout_to_symbolic(lay, reveal_narrow=reveal_narrow)
+    prompt_msgs = _prompt_msgs_for_sym(sym, sc)
 
     cands = candidate_plans(lay)
     feasible: list[tuple[float, str, list[list[str]], object]] = []
@@ -107,19 +220,79 @@ def _process_layout(task: tuple[Layout, str, SimConfig, bool]) -> dict:
             if res.pddl_valid:
                 rejected.append((tag, plan, res))
 
-    sft_row = None
+    sft_rows: list[dict] = []
     dpo_row = None
     if feasible:
         feasible.sort(key=lambda item: item[0])
         best_cost, best_tag, best_plan, _ = feasible[0]
         chosen_cot = plan_to_cot(sym, best_plan, strategy=_strategy_note(best_tag, lay, best_cost))
-        sft_row = {
-            "id": lay.id,
-            "family": lay.family,
-            "tag": best_tag,
-            "cost": round(best_cost, 4),
-            "messages": [*prompt_msgs, {"role": "assistant", "content": chosen_cot}],
-        }
+        sft_rows.append(
+            {
+                "id": lay.id,
+                "family": lay.family,
+                "tag": best_tag,
+                "cost": round(best_cost, 4),
+                "messages": [*prompt_msgs, {"role": "assistant", "content": chosen_cot}],
+            }
+        )
+
+        # Renamed & shuffled graph copy to stop waypoint memorization
+        if augment:
+            aug = _augment_renamed_symbolic(sym, best_plan, rng, tag_idx=0)
+            if aug is not None:
+                aug_sym, aug_plan = aug
+                aug_cot = plan_to_cot(aug_sym, aug_plan, strategy=_strategy_note(best_tag, lay, best_cost))
+                sft_rows.append(
+                    {
+                        "id": aug_sym.id,
+                        "family": lay.family,
+                        "tag": f"{best_tag}_renamed",
+                        "cost": round(best_cost, 4),
+                        "messages": [*_prompt_msgs_for_sym(aug_sym, sc), {"role": "assistant", "content": aug_cot}],
+                    }
+                )
+
+        # Multi-turn MuJoCo physics-feedback repair example
+        if augment and rejected:
+            _, rej_plan, rej_res = rejected[0]
+            rej_cot = plan_to_cot(sym, rej_plan, strategy="Follow shortest symbolic path directly.")
+            repair_cot = plan_to_cot(
+                sym,
+                best_plan,
+                strategy=f"Fix {rej_res.failure_reason}: " + _strategy_note(best_tag, lay, best_cost),
+            )
+            sft_rows.append(
+                {
+                    "id": f"{lay.id}_repair_mj",
+                    "family": lay.family,
+                    "tag": "repair_mujoco",
+                    "messages": [
+                        *prompt_msgs,
+                        {"role": "assistant", "content": rej_cot},
+                        {"role": "user", "content": f"Executing that plan failed.\n{rej_res.feedback_text()}\n\nRevise your reasoning and output a corrected <plan>."},
+                        {"role": "assistant", "content": repair_cot},
+                    ],
+                }
+            )
+        elif augment:
+            corrupted = _corrupt_plan_for_repair(sym, best_plan, rng)
+            if corrupted is not None:
+                bad_plan, fb = corrupted
+                bad_cot = _render_raw_plan_cot(bad_plan, "Attempt direct execution.")
+                repair_cot = plan_to_cot(sym, best_plan, strategy="Fix PDDL error from validator feedback and verify all preconditions.")
+                sft_rows.append(
+                    {
+                        "id": f"{lay.id}_repair_pddl",
+                        "family": lay.family,
+                        "tag": "repair_pddl",
+                        "messages": [
+                            *prompt_msgs,
+                            {"role": "assistant", "content": bad_cot},
+                            {"role": "user", "content": f"Executing that plan failed.\n{fb}\n\nRevise your reasoning and output a corrected <plan>."},
+                            {"role": "assistant", "content": repair_cot},
+                        ],
+                    }
+                )
 
         rej_plan = None
         rej_reason = None
@@ -148,10 +321,58 @@ def _process_layout(task: tuple[Layout, str, SimConfig, bool]) -> dict:
     return {
         "sc": sc,
         "labeled": labeled_recs,
-        "sft": sft_row,
+        "sft_rows": sft_rows,
         "dpo": dpo_row,
         "reject_reasons": dict(reject_reasons),
     }
+
+
+def _generate_symbolic_stage0_rows(
+    n_symbolic: int,
+    *,
+    robot: RobotSpec | None,
+    reveal_narrow: bool,
+) -> list[dict]:
+    """Generate cheap Stage-0 graph-renamed symbolic CoT & PDDL-repair rows across 2-5 room layouts."""
+    if n_symbolic <= 0:
+        return []
+    rb = robot or RobotSpec()
+    rng = random.Random(50000)
+    rows: list[dict] = []
+    for i in range(n_symbolic):
+        fam = FAMILIES[i % len(FAMILIES)]
+        n_lo, n_hi = (4, 5) if (i % 3 == 0 or fam == "multi_relocate") else (2, 3)
+        cfg = GenConfig(min_rooms=n_lo, max_rooms=n_hi, narrow_door_p=0.38, max_hops=1, robot=rb)
+        lay = generate_layout(i, 50000, fam, cfg, split="symbolic_stage0", variety_idx=i)
+        plan = solve_symbolic(lay)
+        if not plan:
+            continue
+        sym = layout_to_symbolic(lay, reveal_narrow=reveal_narrow)
+        aug = _augment_renamed_symbolic(sym, plan, rng, tag_idx=i)
+        use_sym, use_plan = aug if aug is not None else (sym, plan)
+        sc = scenario_record(lay, reveal_narrow=reveal_narrow)
+        p_msgs = _prompt_msgs_for_sym(use_sym, sc)
+        cot = plan_to_cot(use_sym, use_plan, strategy="Follow exact directed edges and track heading/no-turn preconditions.")
+        rows.append({"id": use_sym.id, "family": fam, "tag": "symbolic_stage0", "messages": [*p_msgs, {"role": "assistant", "content": cot}]})
+        if i % 2 == 1:
+            corrupted = _corrupt_plan_for_repair(use_sym, use_plan, rng)
+            if corrupted is not None:
+                bad_plan, fb = corrupted
+                bad_cot = _render_raw_plan_cot(bad_plan, "Attempt initial plan.")
+                rows.append(
+                    {
+                        "id": f"{use_sym.id}_repair",
+                        "family": fam,
+                        "tag": "symbolic_repair",
+                        "messages": [
+                            *p_msgs,
+                            {"role": "assistant", "content": bad_cot},
+                            {"role": "user", "content": f"Executing that plan failed.\n{fb}\n\nRevise your reasoning and output a corrected <plan>."},
+                            {"role": "assistant", "content": cot},
+                        ],
+                    }
+                )
+    return rows
 
 
 def generate_dataset(
@@ -163,6 +384,8 @@ def generate_dataset(
     sim_cfg: SimConfig | None = None,
     families: list[str] | None = None,
     reveal_narrow: bool = False,
+    augment: bool = True,
+    symbolic_n: int = 0,
     progress_every: int = 20,
     workers: int | None = None,
 ) -> dict:
@@ -186,60 +409,49 @@ def generate_dataset(
     n_dpo = 0
     reject_reasons: Counter[str] = Counter()
 
-    tasks = [(lay, split, sim_cfg, reveal_narrow) for lay in layouts]
+    tasks = [(lay, split, sim_cfg, reveal_narrow, augment) for lay in layouts]
     with (
         out_path.open("w") as f_lab,
         sc_path.open("w") as f_sc,
         sft_path.open("w") as f_sft,
         dpo_path.open("w") as f_dpo,
     ):
-        if workers > 1:
-            with ProcessPoolExecutor(max_workers=workers) as pool:
-                results_iter = pool.map(_process_layout, tasks)
-                for idx, item in enumerate(results_iter):
-                    f_sc.write(json.dumps(item["sc"]) + "\n")
-                    for rec in item["labeled"]:
-                        f_lab.write(json.dumps(rec) + "\n")
-                        n_labeled += 1
-                    reject_reasons.update(item["reject_reasons"])
-                    if item["sft"] is not None:
-                        n_feasible_layouts += 1
-                        f_sft.write(json.dumps(item["sft"]) + "\n")
-                        n_sft += 1
-                    if item["dpo"] is not None:
-                        f_dpo.write(json.dumps(item["dpo"]) + "\n")
-                        n_dpo += 1
-                    if progress_every > 0 and ((idx + 1) % progress_every == 0 or idx + 1 == len(layouts)):
-                        elapsed = time.perf_counter() - t0
-                        print(
-                            f"[data:{split}] {idx + 1}/{len(layouts)} "
-                            f"feasible={n_feasible_layouts} sft={n_sft} dpo={n_dpo} "
-                            f"({elapsed:.1f}s)",
-                            flush=True,
-                        )
-        else:
-            for idx, task in enumerate(tasks):
-                item = _process_layout(task)
-                f_sc.write(json.dumps(item["sc"]) + "\n")
-                for rec in item["labeled"]:
-                    f_lab.write(json.dumps(rec) + "\n")
-                    n_labeled += 1
-                reject_reasons.update(item["reject_reasons"])
-                if item["sft"] is not None:
-                    n_feasible_layouts += 1
-                    f_sft.write(json.dumps(item["sft"]) + "\n")
+        def _iter_results():
+            if workers > 1:
+                with ProcessPoolExecutor(max_workers=workers) as pool:
+                    yield from pool.map(_process_layout, tasks)
+            else:
+                for task in tasks:
+                    yield _process_layout(task)
+
+        for idx, item in enumerate(_iter_results()):
+            f_sc.write(json.dumps(item["sc"]) + "\n")
+            for rec in item["labeled"]:
+                f_lab.write(json.dumps(rec) + "\n")
+                n_labeled += 1
+            reject_reasons.update(item["reject_reasons"])
+            if item["sft_rows"]:
+                n_feasible_layouts += 1
+                for row in item["sft_rows"]:
+                    f_sft.write(json.dumps(row) + "\n")
                     n_sft += 1
-                if item["dpo"] is not None:
-                    f_dpo.write(json.dumps(item["dpo"]) + "\n")
-                    n_dpo += 1
-                if progress_every > 0 and ((idx + 1) % progress_every == 0 or idx + 1 == len(layouts)):
-                    elapsed = time.perf_counter() - t0
-                    print(
-                        f"[data:{split}] {idx + 1}/{len(layouts)} "
-                        f"feasible={n_feasible_layouts} sft={n_sft} dpo={n_dpo} "
-                        f"({elapsed:.1f}s)",
-                        flush=True,
-                    )
+            if item["dpo"] is not None:
+                f_dpo.write(json.dumps(item["dpo"]) + "\n")
+                n_dpo += 1
+            if progress_every > 0 and ((idx + 1) % progress_every == 0 or idx + 1 == len(layouts)):
+                elapsed = time.perf_counter() - t0
+                print(
+                    f"[data:{split}] {idx + 1}/{len(layouts)} "
+                    f"feasible={n_feasible_layouts} sft={n_sft} dpo={n_dpo} "
+                    f"({elapsed:.1f}s)",
+                    flush=True,
+                )
+
+        if symbolic_n > 0:
+            sym_rows = _generate_symbolic_stage0_rows(symbolic_n, robot=robot, reveal_narrow=reveal_narrow)
+            for row in sym_rows:
+                f_sft.write(json.dumps(row) + "\n")
+                n_sft += 1
 
     summary = {
         "split": split,

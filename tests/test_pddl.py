@@ -82,3 +82,17 @@ def test_hinged_door_pddl_validation_and_symbolic_plan():
     bad = validate_plan(sym, without_open)
     assert not bad.ok
     assert bad.error == "pddl_invalid"
+
+
+def test_validator_provides_rich_state_and_edge_feedback():
+    sym, _ = FEWSHOT[0]
+    bad = [["turn", "r1_c", "east", "north"], ["drive-backward", "r1_c", "d0_b", "north"]]
+    res = validate_plan(sym, bad)
+    assert not res.ok
+    assert "State before step:" in res.message
+    assert "Outgoing edges from r1_c:" in res.message
+    assert "drive-backward takes 4 args" in res.message
+    # Render description includes per-waypoint directed neighbors
+    desc = sym.render_description()
+    assert "Edges (directed neighbors per waypoint):" in desc
+    assert "west->d0_b" in desc

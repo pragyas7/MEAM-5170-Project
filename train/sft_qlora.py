@@ -104,17 +104,35 @@ def main() -> None:
 
     ds = Dataset.from_list([{"messages": r["messages"]} for r in rows]).shuffle(seed=int(cfg.get("seed", 0)))
 
-    # Mask prompt tokens so SFT focuses capacity on <reasoning> and <plan> instead of memorizing PDDL prompts.
+    # Mask prompt AND any earlier failed assistant/feedback turns so SFT trains ONLY on the final assistant completion.
     collator = None
     probe_txt = tokenizer.apply_chat_template(
         [{"role": "user", "content": "u"}, {"role": "assistant", "content": "a"}],
         tokenize=False,
     )
     if "<|im_start|>assistant\n" in probe_txt:
-        collator = DataCollatorForCompletionOnlyLM(
+        base_collator = DataCollatorForCompletionOnlyLM(
             response_template="<|im_start|>assistant\n",
             tokenizer=tokenizer,
         )
+        tmpl_ids = tokenizer.encode("<|im_start|>assistant\n", add_special_tokens=False)
+
+        def _last_turn_collator(features):
+            batch = base_collator(features)
+            ids = batch["input_ids"]
+            labels = batch["labels"]
+            tlen = len(tmpl_ids)
+            for row_i in range(ids.shape[0]):
+                seq = ids[row_i].tolist()
+                last_end = -1
+                for pos in range(len(seq) - tlen + 1):
+                    if seq[pos : pos + tlen] == tmpl_ids:
+                        last_end = pos + tlen
+                if last_end > 0:
+                    labels[row_i, :last_end] = -100
+            return batch
+
+        collator = _last_turn_collator
 
     sft_kwargs = dict(
         output_dir=cfg["output_dir"],

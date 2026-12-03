@@ -20,5 +20,7 @@
   },
   "robot_config": "configs/robot_default.json",
   "output_dir": "results/e1",
+  "eval_batch_size": 6,
+  "max_tokens": 1024,
   "K": 3
 }
