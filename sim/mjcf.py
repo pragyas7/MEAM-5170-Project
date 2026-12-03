@@ -124,6 +124,40 @@ def build_mjcf(layout: Layout, sim_cfg: SimConfig | None = None) -> str:
             f'size="0.065 0.0015" rgba="{rgba}" contype="0" conaffinity="0"/>'
         )
 
+    # Hinged doors (optional: only emitted when doorways are marked `hinged=True`)
+    door_bodies: list[str] = []
+    door_actuators: list[str] = []
+    for d in layout.doorways:
+        if not d.hinged:
+            continue
+        leaf_t = 0.04
+        leaf_len = max(0.30, d.width - 0.05)
+        half_h = 0.5 * WALL_HEIGHT
+        if d.axis == "x":
+            hx, hy = d.x + 0.5 * d.w, d.y + 0.025
+            lcx, lcy = 0.0, 0.5 * leaf_len
+            lsx, lsy = 0.5 * leaf_t, 0.5 * leaf_len
+            hcx, hcy = 0.0, leaf_len - 0.07
+        else:
+            hx, hy = d.x + 0.025, d.y + 0.5 * d.h
+            lcx, lcy = 0.5 * leaf_len, 0.0
+            lsx, lsy = 0.5 * leaf_len, 0.5 * leaf_t
+            hcx, hcy = leaf_len - 0.07, 0.0
+        door_bodies.append(
+            f'    <body name="door_{escape(d.name)}" pos="{hx:.4f} {hy:.4f} 0">\n'
+            f'      <joint name="jnt_door_{escape(d.name)}" type="hinge" axis="0 0 1" limited="true" range="-1.48 1.48" ref="0" damping="2.5"/>\n'
+            f'      <geom name="geom_door_{escape(d.name)}" type="box" pos="{lcx:.4f} {lcy:.4f} {half_h:.4f}" '
+            f'size="{lsx:.4f} {lsy:.4f} {half_h:.4f}" mass="3.5" rgba="0.58 0.38 0.22 1" '
+            f'contype="1" conaffinity="1" friction="0.4 0.005 0.0001"/>\n'
+            f'      <geom name="handle_door_{escape(d.name)}" type="cylinder" pos="{hcx:.4f} {hcy:.4f} {half_h:.4f}" '
+            f'size="0.028 0.04" rgba="0.88 0.72 0.28 1" contype="0" conaffinity="0"/>\n'
+            f'    </body>'
+        )
+        door_actuators.append(
+            f'    <position name="act_door_{escape(d.name)}" joint="jnt_door_{escape(d.name)}" '
+            f'kp="45" kv="7" ctrlrange="-1.46 1.46" forcerange="-35 35"/>'
+        )
+
     # Dynamic boxes
     box_bodies: list[str] = []
     weld_lines: list[str] = []
@@ -242,6 +276,7 @@ def build_mjcf(layout: Layout, sim_cfg: SimConfig | None = None) -> str:
       </body>
     </body>
 
+{chr(10).join(door_bodies)}
 {chr(10).join(box_bodies)}
   </worldbody>
 
@@ -265,6 +300,7 @@ def build_mjcf(layout: Layout, sim_cfg: SimConfig | None = None) -> str:
     <position name="act_arm_lift" joint="jnt_arm_lift" kp="2200" kv="90" ctrlrange="0 0.06" forcerange="-350 350"/>
     <position name="act_finger_left" joint="jnt_finger_left" kp="80" kv="8" ctrlrange="-0.075 0.10" forcerange="-25 25"/>
     <position name="act_finger_right" joint="jnt_finger_right" kp="80" kv="8" ctrlrange="-0.075 0.10" forcerange="-25 25"/>
+{chr(10).join(door_actuators)}
   </actuator>
 </mujoco>
 """

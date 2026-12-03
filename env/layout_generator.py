@@ -41,6 +41,8 @@ from .models import (
 FAMILIES = ["relocate", "relocate_return", "multi_relocate", "no_turn", "blocked_door"]
 ID_FAMILIES = ["relocate", "relocate_return", "no_turn", "blocked_door"]
 OOD_FAMILIES = ["multi_relocate", "no_turn", "blocked_door", "relocate_return"]
+HINGED_DOOR_FAMILY = "hinged_door"
+OPTIONAL_FAMILIES = [*FAMILIES, HINGED_DOOR_FAMILY]
 HEADINGS = ["north", "east", "south", "west"]
 T = 0.15            # wall thickness
 RES = 0.05          # occupancy resolution
@@ -64,6 +66,7 @@ class GenConfig:
     n_zones: tuple[int, int] = (1, 2)
     n_alcoves: tuple[int, int] = (1, 2)
     max_hops: int = 3             # 1 = only neighbouring waypoints; higher = shorter plans, denser graph
+    hinged_doors: bool = False    # opt-in: mount closed hinged doors across wide doorways
     robot: RobotSpec = field(default_factory=RobotSpec)
 
 
@@ -275,7 +278,10 @@ def _build_geometry(rng, cfg, seed, idx, family, split="custom") -> Layout:
     for k, (a, b, d) in enumerate(_door_cells(rng, cells)):
         ra = rooms[[r.name for r in rooms].index(room_at[a])]
         rb = rooms[[r.name for r in rooms].index(room_at[b])]
-        dw = round(rng.uniform(0.55, 0.75) if rng.random() < cfg.narrow_door_p else rng.uniform(0.9, 1.4), 2)
+        if family == HINGED_DOOR_FAMILY or cfg.hinged_doors:
+            dw = round(rng.uniform(0.95, 1.35), 2)
+        else:
+            dw = round(rng.uniform(0.55, 0.75) if rng.random() < cfg.narrow_door_p else rng.uniform(0.9, 1.4), 2)
         if d == "east":
             wall_x, yc = ra.x + ra.w, ra.center[1]
             gap = Rect(x=wall_x, y=yc - dw / 2, w=T, h=dw)
@@ -443,9 +449,13 @@ def _make_box(rng, name, wp, across=None, door_axis=None, along=None, max_size=0
     )
 
 
-def _assign_task(rng, layout, family):
+ROOM_MODES = ("all_same", "robot_src_cross", "remote_same", "cross_away")
+
+
+def _assign_task(rng, layout, family, variety_idx: int = 0, *, hinged_doors: bool = False):
     names = [w.name for w in layout.waypoints]
     kind = {w.name: w.kind for w in layout.waypoints}
+    wp_room = {w.name: w.room for w in layout.waypoints}
     nt = set(layout.no_turn)
     adj = layout.wp_adjacency()
     dist = {n: _bfs(adj, n) for n in names}
@@ -454,15 +464,64 @@ def _assign_task(rng, layout, family):
     obj_pool, dest_pool = pick("spot", "alcove", "room-center"), pick("zone", "room-center", "spot", "alcove")
     if not starts or not obj_pool:
         raise Retry
-    robot_wp = rng.choice(starts)
+    mode = ROOM_MODES[variety_idx % len(ROOM_MODES)]
     heading = rng.choice(HEADINGS)
     boxes, goal = [], []
 
-    def far_dest(src, banned, min_d):
-        c = [d for d in dest_pool if d not in banned and dist[src].get(d, -1) >= min_d]
-        if not c:
-            raise Retry
-        return rng.choice(c)
+    def pair_cands(srcs, dsts, *, same_room: bool | None, min_d: int, banned: set[str] = frozenset()):
+        return [
+            (s, d)
+            for s in srcs
+            for d in dsts
+            if s != d
+            and s not in banned
+            and d not in banned
+            and (same_room is None or (wp_room[s] == wp_room[d]) == same_room)
+            and dist[s].get(d, -1) >= min_d
+        ]
+
+    def pick_relocate_triple(avoid_dst: bool):
+        def triples(same_room: bool, min_d: int, room_ok, disallow_dst: bool):
+            out = []
+            for s, d in pair_cands(obj_pool, dest_pool, same_room=same_room, min_d=min_d):
+                for r in starts:
+                    if r != s and (not disallow_dst or r != d) and room_ok(wp_room[r], wp_room[s], wp_room[d]):
+                        out.append((r, s, d))
+            return out
+
+        if mode == "all_same":
+            pred = lambda rr, rs, rd: rr == rs == rd
+            for min_d in (2, 1):
+                c = triples(True, min_d, pred, True)
+                if c:
+                    return rng.choice(c)
+            if not avoid_dst:
+                for min_d in (2, 1):
+                    c = triples(True, min_d, pred, False)
+                    if c:
+                        return rng.choice(c)
+        elif mode == "robot_src_cross":
+            c = triples(False, 3, lambda rr, rs, rd: rr == rs, avoid_dst)
+            if not c and not avoid_dst:
+                c = triples(False, 3, lambda rr, rs, rd: rr == rs, False)
+            if c:
+                return rng.choice(c)
+        elif mode == "remote_same":
+            for min_d in (2, 1):
+                c = triples(True, min_d, lambda rr, rs, rd: rr != rs, avoid_dst)
+                if c:
+                    return rng.choice(c)
+        else:  # cross_away: prefer all 3 rooms distinct, fallback to robot in dst room
+            for pred in (
+                lambda rr, rs, rd: rr != rs and rr != rd,
+                lambda rr, rs, rd: rr != rs,
+            ):
+                c = triples(False, 3, pred, avoid_dst)
+                if not c and not avoid_dst:
+                    c = triples(False, 3, pred, False)
+                if c:
+                    return rng.choice(c)
+        raise Retry
 
     alc_widths = {a.name: a.width for a in layout.alcoves}
 
@@ -473,22 +532,93 @@ def _assign_task(rng, layout, family):
         return 0.56
 
     if family in ("relocate", "relocate_return"):
-        src = rng.choice(obj_pool)
-        dst = far_dest(src, {src}, 3)
+        robot_wp, src, dst = pick_relocate_triple(avoid_dst=(family == "relocate_return"))
         boxes.append(_make_box(rng, "box0", layout.waypoint(src), max_size=min(max_box_at(src), max_box_at(dst))))
         goal.append(GoalAtom(kind="box_at", waypoint=dst, object="box0"))
         if family == "relocate_return":
             goal.append(GoalAtom(kind="robot_at", waypoint=robot_wp))
     elif family == "multi_relocate":
-        used = set()
-        for i in range(2):
-            free = [n for n in obj_pool if n not in used]
-            if not free:
+        def pick_pair(srcs, dsts, *, same_room: bool | None, min_dists=(2,), banned: set[str] = frozenset(), s_pred=None):
+            for md in min_dists:
+                c = [
+                    (s, d)
+                    for s, d in pair_cands(srcs, dsts, same_room=same_room, min_d=md, banned=banned)
+                    if s_pred is None or s_pred(wp_room[s], wp_room[d])
+                ]
+                if c:
+                    return rng.choice(c)
+            return None
+
+        if mode == "all_same":
+            triples = [
+                (r, s, d)
+                for s, d in pair_cands(obj_pool, dest_pool, same_room=True, min_d=2)
+                or pair_cands(obj_pool, dest_pool, same_room=True, min_d=1)
+                for r in starts
+                if r != s and wp_room[r] == wp_room[s]
+            ]
+            if not triples:
                 raise Retry
-            src = rng.choice(free)
-            used.add(src)
-            dst = far_dest(src, used | {g.waypoint for g in goal}, 2)
-            used.add(dst)
+            prefer = [t for t in triples if t[0] != t[2]]
+            robot_wp, src0, dst0 = rng.choice(prefer or triples)
+            p1 = (
+                pick_pair(obj_pool, dest_pool, same_room=True, min_dists=(2, 1), banned={robot_wp, src0, dst0})
+                or pick_pair(obj_pool, dest_pool, same_room=None, min_dists=(2,), banned={robot_wp, src0, dst0})
+            )
+        elif mode == "robot_src_cross":
+            triples = [
+                (r, s, d)
+                for s, d in pair_cands(obj_pool, dest_pool, same_room=False, min_d=3)
+                for r in starts
+                if r != s and wp_room[r] == wp_room[s]
+            ]
+            if not triples:
+                raise Retry
+            robot_wp, src0, dst0 = rng.choice(triples)
+            p1 = (
+                pick_pair(obj_pool, dest_pool, same_room=False, min_dists=(2,), banned={robot_wp, src0, dst0}, s_pred=lambda rs, rd: rs != wp_room[robot_wp])
+                or pick_pair(obj_pool, dest_pool, same_room=None, min_dists=(2,), banned={robot_wp, src0, dst0})
+            )
+        elif mode == "remote_same":
+            triples = [
+                (r, s, d)
+                for s, d in pair_cands(obj_pool, dest_pool, same_room=True, min_d=2)
+                or pair_cands(obj_pool, dest_pool, same_room=True, min_d=1)
+                for r in starts
+                if wp_room[r] != wp_room[s]
+            ]
+            if not triples:
+                raise Retry
+            robot_wp, src0, dst0 = rng.choice(triples)
+            p1 = (
+                pick_pair(obj_pool, dest_pool, same_room=True, min_dists=(2, 1), banned={robot_wp, src0, dst0}, s_pred=lambda rs, rd: rs != wp_room[robot_wp])
+                or pick_pair(obj_pool, dest_pool, same_room=None, min_dists=(2,), banned={robot_wp, src0, dst0}, s_pred=lambda rs, rd: rs != wp_room[robot_wp])
+            )
+        else:  # cross_away
+            triples = [
+                (r, s, d)
+                for s, d in pair_cands(obj_pool, dest_pool, same_room=False, min_d=3)
+                for r in starts
+                if wp_room[r] != wp_room[s] and wp_room[r] != wp_room[d]
+            ]
+            if not triples:
+                triples = [
+                    (r, s, d)
+                    for s, d in pair_cands(obj_pool, dest_pool, same_room=False, min_d=3)
+                    for r in starts
+                    if wp_room[r] != wp_room[s]
+                ]
+            if not triples:
+                raise Retry
+            robot_wp, src0, dst0 = rng.choice(triples)
+            p1 = (
+                pick_pair(obj_pool, dest_pool, same_room=False, min_dists=(2,), banned={robot_wp, src0, dst0}, s_pred=lambda rs, rd: rs != wp_room[robot_wp] and rs != wp_room[src0])
+                or pick_pair(obj_pool, dest_pool, same_room=None, min_dists=(2,), banned={robot_wp, src0, dst0}, s_pred=lambda rs, rd: rs != wp_room[robot_wp])
+            )
+        if p1 is None:
+            raise Retry
+        src1, dst1 = p1
+        for i, (src, dst) in enumerate(((src0, dst0), (src1, dst1))):
             boxes.append(_make_box(rng, f"box{i}", layout.waypoint(src), max_size=min(max_box_at(src), max_box_at(dst))))
             goal.append(GoalAtom(kind="box_at", waypoint=dst, object=f"box{i}"))
     elif family == "no_turn":
@@ -496,11 +626,49 @@ def _assign_task(rng, layout, family):
         if not tight:
             raise Retry
         alc = rng.choice(tight)
+        r_alc = wp_room[alc]
         others = [n for n in obj_pool if kind[n] != "alcove" and dist[alc].get(n, -1) >= 2]
         if not others:
             raise Retry
-        other = rng.choice(others)
-        src, dst = (alc, other) if rng.random() < 0.5 else (other, alc)     # fetch out of / deposit into
+        same_room_other = mode in ("all_same", "remote_same")
+        pool_o = [o for o in others if (wp_room[o] == r_alc) == same_room_other]
+        if not pool_o:
+            raise Retry
+        fetch_first = rng.random() < 0.5
+
+        def no_turn_triples():
+            orients = ((alc, True), (alc, False)) if fetch_first else ((alc, False), (alc, True))
+            for _, is_fetch in orients:
+                cands = []
+                for o in pool_o:
+                    src, dst = (alc, o) if is_fetch else (o, alc)
+                    for r in starts:
+                        if r == src:
+                            continue
+                        rr, rs, rd = wp_room[r], wp_room[src], wp_room[dst]
+                        ok = (
+                            (rr == rs == rd) if mode == "all_same"
+                            else (rr == rs) if mode == "robot_src_cross"
+                            else (rr != r_alc) if mode == "remote_same"
+                            else (rr != rs and rr != rd)
+                        )
+                        if ok:
+                            cands.append((r, src, dst))
+                if not cands and mode == "cross_away":
+                    for o in pool_o:
+                        src, dst = (alc, o) if is_fetch else (o, alc)
+                        for r in starts:
+                            if r != src and wp_room[r] != wp_room[src]:
+                                cands.append((r, src, dst))
+                if cands:
+                    prefer = [t for t in cands if t[0] != t[2]]
+                    return rng.choice(prefer or cands)
+            return None
+
+        picked = no_turn_triples()
+        if picked is None:
+            raise Retry
+        robot_wp, src, dst = picked
         boxes.append(_make_box(rng, "box0", layout.waypoint(src), max_size=min(max_box_at(src), max_box_at(dst))))
         goal.append(GoalAtom(kind="box_at", waypoint=dst, object="box0"))
     elif family == "blocked_door":
@@ -521,8 +689,38 @@ def _assign_task(rng, layout, family):
         box.blocking = door.name
         boxes.append(box)
         goal.append(GoalAtom(kind="robot_at", waypoint=goal_wp))
+    elif family == HINGED_DOOR_FAMILY:
+        wide_doors = [d for d in layout.doorways if d.width >= 0.85]
+        if not wide_doors:
+            raise Retry
+        door = rng.choice(wide_doors)
+        # Mark target doorway (and optionally 1 more wide doorway) as closed hinged doors
+        door.hinged = True
+        door.door_open = False
+        door.swing_dir = rng.choice((-1, 1))
+        for other_d in wide_doors:
+            if other_d is not door and rng.random() < 0.5:
+                other_d.hinged = True
+                other_d.door_open = False
+                other_d.swing_dir = rng.choice((-1, 1))
+        a_side, b_side = (door.room_a, door.room_b) if rng.random() < 0.5 else (door.room_b, door.room_a)
+        start_cands = [w for w in starts if wp_room[w] == a_side]
+        goal_cands = [w for w in pick("room-center", "spot", "zone") if wp_room[w] == b_side]
+        if not start_cands or not goal_cands:
+            raise Retry
+        robot_wp = f"{a_side}_c" if (variety_idx % 2 == 0 and f"{a_side}_c" in start_cands) else rng.choice(start_cands)
+        goal_wp = f"{b_side}_c" if (variety_idx % 2 == 0 and f"{b_side}_c" in goal_cands) else rng.choice(goal_cands)
+        goal.append(GoalAtom(kind="robot_at", waypoint=goal_wp))
     else:
         raise ValueError(family)
+
+    if hinged_doors and family != HINGED_DOOR_FAMILY:
+        blocked = {b.blocking for b in boxes if b.blocking}
+        for d in layout.doorways:
+            if d.name not in blocked and d.width >= 0.85:
+                d.hinged = True
+                d.door_open = False
+                d.swing_dir = rng.choice((-1, 1))
 
     reach = dist[robot_wp]
     for b in boxes:
@@ -550,37 +748,46 @@ def generate_layout(
     cfg: GenConfig | None = None,
     *,
     split: str = "custom",
+    variety_idx: int | None = None,
 ) -> Layout:
     cfg = cfg or GenConfig()
+    v_idx = idx if variety_idx is None else variety_idx
     for attempt in range(80):
         rng = random.Random(f"{seed}-{idx}-{attempt}")        # str seeds are deterministic
         try:
             layout = _build_geometry(rng, cfg, seed, idx, family, split=split)
             layout.edges, layout.no_turn, layout.no_turn_arm = derive_graph(layout)
-            _assign_task(rng, layout, family)
+            _assign_task(rng, layout, family, variety_idx=v_idx, hinged_doors=cfg.hinged_doors)
             return layout
         except Retry:
             continue
     raise RuntimeError(f"no valid layout for family={family} idx={idx} seed={seed}")
 
 
-def split_config(split: str, robot: RobotSpec | None = None) -> tuple[GenConfig, list[str], int]:
+def split_config(
+    split: str,
+    robot: RobotSpec | None = None,
+    *,
+    include_hinged_door: bool = False,
+    hinged_doors: bool = False,
+) -> tuple[GenConfig, list[str], int]:
     """Return `(GenConfig, families, base_seed)` for train, test_id, or test_ood.
 
-    - train / test_id: 2-3 rooms, single-object & blocked-door families
+    - train / test_id: 2-3 rooms, single-object & blocked-door families (opt-in `hinged_door` disabled by default)
     - test_ood: 4-5 rooms (including 3x2 grids) + held-out `multi_relocate` family
     """
     rb = robot or RobotSpec()
+    extra = [HINGED_DOOR_FAMILY] if include_hinged_door else []
     if split in ("train", "test_id"):
         return (
-            GenConfig(min_rooms=2, max_rooms=3, narrow_door_p=0.35, max_hops=1, robot=rb),
-            list(ID_FAMILIES),
+            GenConfig(min_rooms=2, max_rooms=3, narrow_door_p=0.35, max_hops=1, hinged_doors=hinged_doors, robot=rb),
+            [*ID_FAMILIES, *extra],
             SPLIT_SEED[split],
         )
     if split == "test_ood":
         return (
-            GenConfig(min_rooms=4, max_rooms=5, narrow_door_p=0.40, max_hops=1, robot=rb),
-            list(OOD_FAMILIES),
+            GenConfig(min_rooms=4, max_rooms=5, narrow_door_p=0.40, max_hops=1, hinged_doors=hinged_doors, robot=rb),
+            [*OOD_FAMILIES, *extra],
             SPLIT_SEED[split],
         )
     raise ValueError(f"unknown split {split!r}")
@@ -592,11 +799,21 @@ def load_split(
     *,
     robot: RobotSpec | None = None,
     families: list[str] | None = None,
+    include_hinged_door: bool = False,
+    hinged_doors: bool = False,
 ) -> list[Layout]:
-    cfg, default_fams, base_seed = split_config(split, robot=robot)
+    cfg, default_fams, base_seed = split_config(
+        split,
+        robot=robot,
+        include_hinged_door=include_hinged_door,
+        hinged_doors=hinged_doors,
+    )
     fams = families or default_fams
     layouts: list[Layout] = []
+    fam_counts: dict[str, int] = {}
     for i in range(n):
         fam = fams[i % len(fams)]
-        layouts.append(generate_layout(i, base_seed, fam, cfg, split=split))
+        v_idx = fam_counts.get(fam, 0)
+        fam_counts[fam] = v_idx + 1
+        layouts.append(generate_layout(i, base_seed, fam, cfg, split=split, variety_idx=v_idx))
     return layouts

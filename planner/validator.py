@@ -22,6 +22,7 @@ class PDDLState:
     hand_open: bool = True
     holding: set[str] = field(default_factory=set)
     obj_at: dict[str, str] = field(default_factory=dict)
+    door_open: dict[str, bool] = field(default_factory=dict)
 
     def copy(self) -> "PDDLState":
         return PDDLState(
@@ -31,12 +32,16 @@ class PDDLState:
             hand_open=self.hand_open,
             holding=set(self.holding),
             obj_at=dict(self.obj_at),
+            door_open=dict(self.door_open),
         )
 
     def summary(self) -> str:
         held = ",".join(sorted(self.holding)) if self.holding else "none"
         hand = "open" if self.hand_open else "closed"
         objs = ", ".join(f"{k}@{v}" for k, v in sorted(self.obj_at.items()))
+        if self.door_open:
+            doors = ", ".join(f"{k}={'open' if v else 'closed'}" for k, v in sorted(self.door_open.items()))
+            return f"robot@{self.robot_at} facing={self.facing} arm={self.arm_at} hand={hand} holding={held} [{objs}] doors=[{doors}]"
         return f"robot@{self.robot_at} facing={self.facing} arm={self.arm_at} hand={hand} holding={held} [{objs}]"
 
 
@@ -59,6 +64,7 @@ def initial_state(problem: SymbolicProblem) -> PDDLState:
         hand_open=True,
         holding=set(),
         obj_at={o.name: o.loc for o in problem.objects},
+        door_open={d.name: d.door_open for d in problem.doors},
     )
 
 
@@ -68,6 +74,16 @@ def _edge_set(problem: SymbolicProblem) -> set[tuple[str, str, str]]:
         edges.add((e.a, e.b, e.heading))
         edges.add((e.b, e.a, OPPOSITE[e.heading]))
     return edges
+
+
+def _door_edges(problem: SymbolicProblem) -> dict[tuple[str, str], str]:
+    mapping: dict[tuple[str, str], str] = {}
+    for d in problem.doors:
+        pairs = d.crossing_edges or [(d.a, d.m), (d.b, d.m)]
+        for u, v in pairs:
+            mapping[(u, v)] = d.name
+            mapping[(v, u)] = d.name
+    return mapping
 
 
 def check_goal(problem: SymbolicProblem, state: PDDLState) -> tuple[bool, list[str]]:
@@ -92,12 +108,21 @@ def step_action(
     locs: set[str],
     objs: set[str],
     no_turn: set[str],
+    door_edges: dict[tuple[str, str], str] | None = None,
 ) -> tuple[PDDLState | None, str | None]:
     """Apply one PDDL action. Returns `(next_state, error_message)`."""
     if not action:
         return None, "empty action"
+    door_edges = door_edges if door_edges is not None else _door_edges(problem)
+    doors = {d.name for d in problem.doors}
     name, args = action[0], action[1:]
     nxt = state.copy()
+
+    def closed_door_error(a: str, b: str) -> str | None:
+        d = door_edges.get((a, b))
+        if d is not None and not state.door_open.get(d, False):
+            return f"precondition failed: hinged door {d} between {a} and {b} is closed (call open-door first)"
+        return None
 
     if name == "turn":
         if len(args) != 3:
@@ -126,6 +151,8 @@ def step_action(
             return None, f"precondition (facing {h}) failed (robot faces {state.facing})"
         if (a, b, h) not in edges:
             return None, f"precondition (edge {a} {b} {h}) failed (no such edge)"
+        if err := closed_door_error(a, b):
+            return None, err
         nxt.robot_at = b
         for o in state.holding:
             nxt.obj_at[o] = b
@@ -143,9 +170,33 @@ def step_action(
             return None, f"precondition (opposite {h} {g}) failed"
         if (a, b, g) not in edges:
             return None, f"precondition (edge {a} {b} {g}) failed (no such edge)"
+        if err := closed_door_error(a, b):
+            return None, err
         nxt.robot_at = b
         for o in state.holding:
             nxt.obj_at[o] = b
+        return nxt, None
+
+    if name == "open-door":
+        if len(args) != 4:
+            return None, f"open-door expects 4 args, got {len(args)}"
+        d, a, b, h = args
+        if d not in doors:
+            return None, f"unknown door {d}"
+        if state.robot_at != a:
+            return None, f"precondition (robot-at {a}) failed (robot is at {state.robot_at})"
+        if state.facing != h:
+            return None, f"precondition (facing {h}) failed (robot faces {state.facing})"
+        if (a, b, h) not in edges:
+            return None, f"precondition (edge {a} {b} {h}) failed (no such edge)"
+        d_obj = next((x for x in problem.doors if x.name == d), None)
+        if d_obj is None or (a, b) not in ((d_obj.a, d_obj.m), (d_obj.b, d_obj.m)):
+            return None, f"precondition (door-between {d} {a} {b}) failed (must open from door approach toward {d}_m)"
+        if state.door_open.get(d, False):
+            return None, f"precondition (door-closed {d}) failed ({d} is already open)"
+        if not state.hand_open:
+            return None, "precondition (hand-open) failed (release held object before opening door)"
+        nxt.door_open[d] = True
         return nxt, None
 
     if name == "move-arm":
@@ -208,6 +259,8 @@ def step_action(
             return None, f"precondition (facing {h}) failed (robot faces {state.facing})"
         if (a, b, h) not in edges:
             return None, f"precondition (edge {a} {b} {h}) failed (no such edge)"
+        if err := closed_door_error(a, b):
+            return None, err
         if state.arm_at != "extended-low":
             return None, f"precondition (arm-at extended-low) failed (arm is {state.arm_at})"
         if state.hand_open:
@@ -230,6 +283,7 @@ def validate_plan(problem: SymbolicProblem, plan: list[list[str]]) -> Validation
     locs = {w.name for w in problem.waypoints}
     objs = {o.name for o in problem.objects}
     no_turn = set(problem.no_turn)
+    door_edges = _door_edges(problem)
     trace: list[tuple[list[str], PDDLState]] = []
 
     if not plan:
@@ -246,7 +300,7 @@ def validate_plan(problem: SymbolicProblem, plan: list[list[str]]) -> Validation
         )
 
     for idx, act in enumerate(plan):
-        nxt, err = step_action(problem, state, act, edges, locs, objs, no_turn)
+        nxt, err = step_action(problem, state, act, edges, locs, objs, no_turn, door_edges)
         if err is not None or nxt is None:
             act_str = "(" + " ".join(act) + ")"
             return ValidationResult(

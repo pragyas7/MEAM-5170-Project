@@ -2,8 +2,8 @@
 ;; Needs :conditional-effects (held objects ride along with the base).
 ;; pyperplan does not support conditional effects; use your own validator (or VAL / Fast Downward).
 (define (domain mobile-grasp-push)
-  (:requirements :strips :typing :negative-preconditions :conditional-effects)
-  (:types loc heading obj arm-config)
+  (:requirements :strips :typing :negative-preconditions :existential-preconditions :conditional-effects)
+  (:types loc heading obj arm-config door)
   (:constants north east south west - heading
               stowed extended-low - arm-config)
 
@@ -16,9 +16,12 @@
     (hand-closed)
     (holding ?o - obj)
     (obj-at ?o - obj ?l - loc)       ; same loc as the robot = in contact range
+    (door-closed ?d - door)          ; optional hinged door blocking a doorway edge
+    (door-open ?d - door)
     ;; static facts
     (edge ?a ?b - loc ?h - heading)  ; travelling a -> b goes in compass direction ?h
     (opposite ?h1 ?h2 - heading)
+    (door-between ?d - door ?a ?b - loc)
     (no-turn ?l - loc)               ; robot cannot rotate in place here (derived from geometry)
     (narrow ?a ?b - loc)             ; optional label on thin edges (only when revealed)
     (heavy ?o - obj) (light ?o - obj) (slippery ?o - obj) (fragile ?o - obj))
@@ -32,7 +35,8 @@
   ;; Drive along the edge in the facing direction. Held objects ride along.
   (:action drive-forward
     :parameters (?a ?b - loc ?h - heading)
-    :precondition (and (robot-at ?a) (facing ?h) (edge ?a ?b ?h))
+    :precondition (and (robot-at ?a) (facing ?h) (edge ?a ?b ?h)
+                       (not (exists (?d - door) (and (door-between ?d ?a ?b) (door-closed ?d)))))
     :effect (and (not (robot-at ?a)) (robot-at ?b)
                  (forall (?o - obj)
                    (when (holding ?o)
@@ -41,11 +45,18 @@
   ;; Drive along the edge opposite to the facing direction; heading is unchanged.
   (:action drive-backward
     :parameters (?a ?b - loc ?h - heading ?g - heading)
-    :precondition (and (robot-at ?a) (facing ?h) (opposite ?h ?g) (edge ?a ?b ?g))
+    :precondition (and (robot-at ?a) (facing ?h) (opposite ?h ?g) (edge ?a ?b ?g)
+                       (not (exists (?d - door) (and (door-between ?d ?a ?b) (door-closed ?d)))))
     :effect (and (not (robot-at ?a)) (robot-at ?b)
                  (forall (?o - obj)
                    (when (holding ?o)
                      (and (not (obj-at ?o ?a)) (obj-at ?o ?b))))))
+
+  (:action open-door
+    :parameters (?d - door ?a ?b - loc ?h - heading)
+    :precondition (and (robot-at ?a) (facing ?h) (edge ?a ?b ?h)
+                       (door-between ?d ?a ?b) (door-closed ?d) (hand-open))
+    :effect (and (door-open ?d) (not (door-closed ?d))))
 
   (:action move-arm
     :parameters (?c1 ?c2 - arm-config)
@@ -73,6 +84,7 @@
   (:action push
     :parameters (?o - obj ?a ?b - loc ?h - heading)
     :precondition (and (robot-at ?a) (obj-at ?o ?a) (facing ?h) (edge ?a ?b ?h)
+                       (not (exists (?d - door) (and (door-between ?d ?a ?b) (door-closed ?d))))
                        (arm-at extended-low) (hand-closed) (not (holding ?o)))
     :effect (and (not (robot-at ?a)) (robot-at ?b)
                  (not (obj-at ?o ?a)) (obj-at ?o ?b)

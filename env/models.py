@@ -51,6 +51,9 @@ class Doorway(Rect):
     room_b: str                 # east / north side
     axis: Literal["x", "y"]
     width: float                # free span across travel direction (hidden)
+    hinged: bool = False        # optional hinged door panel across this doorway
+    door_open: bool = False     # initial open/closed state when `hinged` is True
+    swing_dir: int = 1          # default swing sign (+1 or -1) about hinge axis
 
     def other(self, room: str) -> str:
         if room == self.room_a:

@@ -49,3 +49,14 @@ def test_hidden_push_force_and_grasp_mass_limits_trigger():
     res = verify_plan_mujoco(lay, plan)
     assert not res.success
     assert res.failure_reason in ("grasp_too_heavy", "push_force_exceeded", "box_collision", "wall_collision")
+
+
+def test_hinged_door_opens_and_succeeds_in_mujoco():
+    from planner.symbolic import solve_symbolic
+
+    for idx in range(4):
+        lay = generate_layout(idx, 77, "hinged_door")
+        plan = solve_symbolic(lay)
+        assert plan is not None
+        res = verify_plan_mujoco(lay, plan)
+        assert res.success, f"hinged_door idx={idx} failed: {res.failure_reason}: {res.message}"

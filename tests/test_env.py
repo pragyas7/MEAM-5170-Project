@@ -65,3 +65,38 @@ def test_scenario_record_matches_generate_plans_schema():
     for key in ("id", "family", "description", "pddl_problem", "symbolic", "layout"):
         assert key in sc
     assert set(OPPOSITE.keys()) == set(HEADING_VEC.keys())
+
+
+def test_stratified_room_variety_and_no_initial_overlap():
+    for split in ("test_id", "test_ood"):
+        lays = load_split(split, 16)
+        combos_by_fam: dict[str, set[tuple[bool, bool]]] = {}
+        for lay in lays:
+            r_wp = min(lay.waypoints, key=lambda w: (w.x - lay.state.robot.x) ** 2 + (w.y - lay.state.robot.y) ** 2)
+            box_goals = {g.object: g.waypoint for g in lay.goal.atoms if g.kind == "box_at"}
+            for b in lay.state.boxes:
+                b_wp = min(lay.waypoints, key=lambda w: (w.x - b.pose.x) ** 2 + (w.y - b.pose.y) ** 2)
+                assert b_wp.name != r_wp.name, f"{lay.id}: robot spawned on {b.name} at {b_wp.name}"
+                if lay.family != "multi_relocate" and b.name in box_goals:
+                    g_wp = lay.waypoint(box_goals[b.name])
+                    combos_by_fam.setdefault(lay.family, set()).add(
+                        (b_wp.room == r_wp.room, b_wp.room == g_wp.room)
+                    )
+        for fam, combos in combos_by_fam.items():
+            assert combos == {(True, True), (True, False), (False, True), (False, False)}, (
+                f"{split}/{fam} missing room-variety combos: {combos}"
+            )
+
+
+def test_hinged_door_option_disabled_by_default_and_opt_in_works():
+    default_lays = load_split("test_id", 16)
+    assert all(lay.family != "hinged_door" for lay in default_lays)
+    assert all(not d.hinged for lay in default_lays for d in lay.doorways)
+
+    lay = generate_layout(0, 77, "hinged_door")
+    assert lay.n_boxes == 0
+    assert any(d.hinged and not d.door_open for d in lay.doorways)
+    sym = layout_to_symbolic(lay)
+    assert sym.doors
+    assert "(door-closed " in sym.render_pddl()
+    assert "Hinged doors:" in sym.render_description()

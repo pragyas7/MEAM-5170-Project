@@ -37,6 +37,12 @@ def render_layout_2d(
 
     for d in layout.doorways:
         ax.add_patch(patches.Rectangle((d.x, d.y), d.w, d.h, facecolor="#e7efe2", edgecolor="none", zorder=1))
+        if d.hinged and not d.door_open:
+            cx, cy = d.center
+            if d.axis == "x":
+                ax.plot([cx, cx], [d.y + 0.02, d.y + d.h - 0.02], color="#8c5a2b", linewidth=2.6, zorder=4)
+            else:
+                ax.plot([d.x + 0.02, d.x + d.w - 0.02], [cy, cy], color="#8c5a2b", linewidth=2.6, zorder=4)
 
     for a in layout.alcoves:
         ax.add_patch(patches.Rectangle((a.gap.x, a.gap.y), a.gap.w, a.gap.h, facecolor="#f4ebd9", edgecolor="none", zorder=1))

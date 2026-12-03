@@ -80,6 +80,24 @@ class MuJoCoController:
             self.box_geom_ids[b.name] = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"geom_box_{b.name}")
             self.box_weld_ids[b.name] = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_EQUALITY, f"weld_{b.name}")
 
+        self.door_specs = {d.name: d for d in layout.doorways if d.hinged}
+        self.door_act_ids: dict[str, int] = {}
+        self.door_qpos_adr: dict[str, int] = {}
+        self.door_targets: dict[str, float] = {}
+        self.door_geoms: dict[int, str] = {}
+        for dname, d in self.door_specs.items():
+            jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"jnt_door_{dname}")
+            aid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, f"act_door_{dname}")
+            gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"geom_door_{dname}")
+            adr = int(model.jnt_qposadr[jid])
+            ang0 = 1.42 * (1 if d.swing_dir >= 0 else -1) if d.door_open else 0.0
+            self.door_act_ids[dname] = aid
+            self.door_qpos_adr[dname] = adr
+            self.door_targets[dname] = ang0
+            if gid >= 0:
+                self.door_geoms[gid] = dname
+            self.data.qpos[adr] = ang0
+
         # Classify geom IDs for fast contact inspection
         self.wall_geoms: set[int] = set()
         self.arm_geoms: set[int] = set()
@@ -153,6 +171,8 @@ class MuJoCoController:
         self.data.ctrl[self.act_lift] = self.lift_target
         self.data.ctrl[self.act_fl] = self.finger_target
         self.data.ctrl[self.act_fr] = self.finger_target
+        for dname, aid in self.door_act_ids.items():
+            self.data.ctrl[aid] = self.door_targets[dname]
 
     def _maybe_capture(self, force: bool = False) -> None:
         if self._renderer is None:
@@ -187,29 +207,33 @@ class MuJoCoController:
                 peak_force = f_mag
             pen = float(-con.dist)
 
-            # Wall contact check
+            # Wall or closed/hinged-door panel contact check
             is_wall = (g1 in self.wall_geoms) or (g2 in self.wall_geoms)
-            if is_wall and (f_mag > self.cfg.wall_force_tol or pen > self.cfg.wall_contact_tol):
-                other = g2 if g1 in self.wall_geoms else g1
+            door_hit = self.door_geoms.get(g1) or self.door_geoms.get(g2)
+            if (is_wall or door_hit is not None) and (f_mag > self.cfg.wall_force_tol or pen > self.cfg.wall_contact_tol):
+                if is_wall:
+                    other = g2 if g1 in self.wall_geoms else g1
+                else:
+                    other = g2 if g1 in self.door_geoms else g1
                 if other in self.arm_geoms or (other == held_gid and action_name == "turn"):
                     return (
                         "arm_collision",
-                        f"Extended arm/payload collided with wall during {action_name} (force={f_mag:.1f} N).",
+                        f"Extended arm/payload collided with {'door ' + door_hit if door_hit else 'wall'} during {action_name} (force={f_mag:.1f} N).",
                         peak_force,
                     )
                 if other == held_gid or other == allowed_gid:
-                    reason = "doorway_collision" if near_door else "wall_collision"
+                    reason = "doorway_collision" if (near_door or door_hit is not None) else "wall_collision"
                     bname = self.geom_to_box.get(other, "box")
                     return (
                         reason,
-                        f"Box {bname} collided with wall/doorway during {action_name} (force={f_mag:.1f} N).",
+                        f"Box {bname} collided with {'door ' + door_hit if door_hit else 'wall/doorway'} during {action_name} (force={f_mag:.1f} N).",
                         peak_force,
                     )
                 if other in self.base_geoms:
-                    reason = "doorway_collision" if near_door else "wall_collision"
+                    reason = "doorway_collision" if (near_door or door_hit is not None) else "wall_collision"
                     return (
                         reason,
-                        f"Robot base collided with wall during {action_name} (force={f_mag:.1f} N).",
+                        f"Robot base collided with {'door ' + door_hit if door_hit else 'wall'} during {action_name} (force={f_mag:.1f} N).",
                         peak_force,
                     )
 
@@ -405,6 +429,81 @@ class MuJoCoController:
             max_steps * self.cfg.timestep,
             cost,
             peak,
+        )
+
+    def exec_open_door(self, door_name: str, a: str, b: str, h: str) -> ActionOutcome:
+        if door_name not in self.door_specs:
+            return ActionOutcome(False, "infeasible_dynamics", f"Door {door_name} is not a hinged door.", 0.0, 0.0)
+        if not self.hand_open or self.held_box is not None:
+            return ActionOutcome(False, "infeasible_dynamics", "Gripper must be open before opening a door.", 0.0, 0.0)
+
+        door = self.door_specs[door_name]
+        wp_a, wp_b = self.wp_map[a], self.wp_map[b]
+        rx, ry, th = self.robot_pose()
+        target_th = HEADING_ANGLE[h]
+        dist_a = math.hypot(wp_a.x - rx, wp_a.y - ry)
+        if dist_a > 0.35 or abs(_wrap(target_th - th)) > 0.35:
+            return ActionOutcome(
+                False,
+                "goal_not_reached",
+                f"Robot must be aligned at {a} facing {h} to open {door_name}.",
+                0.0,
+                0.0,
+            )
+
+        # Swing away from robot's approach side so the open leaf clears both robot and doorway
+        dx, dy = wp_b.x - wp_a.x, wp_b.y - wp_a.y
+        if door.axis == "x":
+            target_ang = -1.42 if dx >= 0 else 1.42
+        else:
+            target_ang = 1.42 if dy >= 0 else -1.42
+
+        prev_arm = self.arm_target
+        reach_arm = min(self.rb.arm_extra, 0.16)
+        qadr = self.door_qpos_adr[door_name]
+        cost = 0.0
+        peak = 0.0
+
+        for k in range(18):
+            self.arm_target = prev_arm + _smooth_step((k + 1) / 18) * (reach_arm - prev_arm)
+            _, _, th_c = self.robot_pose()
+            w_hold = max(-self.rb.w_max, min(self.rb.w_max, 4.5 * _wrap(target_th - th_c)))
+            cost += self._step_sim(0.0, w_hold)
+
+        self.door_targets[door_name] = target_ang
+        max_steps = int(round(2.4 / self.cfg.timestep))
+        open_steps = 0
+        for k in range(max_steps):
+            open_steps = k + 1
+            _, _, th_c = self.robot_pose()
+            w_hold = max(-self.rb.w_max, min(self.rb.w_max, 4.5 * _wrap(target_th - th_c)))
+            cost += self._step_sim(0.0, w_hold)
+            reason, msg, pf = self._inspect_contacts(action_name=f"open-door({door_name},{a}->{b})")
+            peak = max(peak, pf)
+            if reason:
+                return ActionOutcome(False, reason, msg, open_steps * self.cfg.timestep, cost, peak)
+            if abs(float(self.data.qpos[qadr]) - target_ang) < 0.08:
+                break
+
+        for k in range(15):
+            self.arm_target = reach_arm + _smooth_step((k + 1) / 15) * (prev_arm - reach_arm)
+            cost += self._step_sim(0.0, 0.0)
+
+        if abs(float(self.data.qpos[qadr])) < 1.20:
+            return ActionOutcome(
+                False,
+                "doorway_collision",
+                f"Hinged door {door_name} failed to swing clear (angle={float(self.data.qpos[qadr]):.2f} rad).",
+                2.4,
+                cost,
+                peak,
+            )
+        return ActionOutcome(
+            True,
+            message=f"opened hinged door {door_name} from {a} toward {b}",
+            sim_time=max(0.6, open_steps * self.cfg.timestep),
+            cost=cost,
+            peak_contact_force=peak,
         )
 
     def exec_drive(

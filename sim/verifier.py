@@ -165,6 +165,8 @@ def verify_plan_mujoco(
                 out = ctrl.exec_grasp(args[0], args[1])
             elif name == "push":
                 out = ctrl.exec_push(args[0], args[1], args[2], args[3])
+            elif name == "open-door":
+                out = ctrl.exec_open_door(args[0], args[1], args[2], args[3])
             else:
                 out = None
 

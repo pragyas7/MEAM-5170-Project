@@ -65,3 +65,20 @@ def test_build_messages_supports_feedback_history():
     assert len(msgs) == 3
     assert msgs[1]["role"] == "assistant"
     assert "Executing that plan failed" in msgs[2]["content"]
+
+
+def test_hinged_door_pddl_validation_and_symbolic_plan():
+    lay = generate_layout(0, 77, "hinged_door")
+    sym = layout_to_symbolic(lay)
+    op = solve_symbolic(lay)
+    assert op is not None
+    assert any(act[0] == "open-door" for act in op)
+    res = validate_plan(sym, op)
+    assert res.ok and res.goal_satisfied, res.message
+    cot = plan_to_cot(sym, op)
+    assert not parse_response(cot)["parse_errors"]
+    # Dropping open-door must fail symbolic validation
+    without_open = [act for act in op if act[0] != "open-door"]
+    bad = validate_plan(sym, without_open)
+    assert not bad.ok
+    assert bad.error == "pddl_invalid"
