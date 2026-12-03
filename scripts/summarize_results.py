@@ -17,7 +17,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from eval.plots import COLORS  # noqa: E402
+from eval.plots import COLORS, DISPLAY_NAMES  # noqa: E402
+
+
+def _disp(p: str) -> str:
+    return DISPLAY_NAMES.get(p, p)
 
 
 def _read_json(path: Path) -> dict | None:
@@ -73,7 +77,7 @@ def build_tables(e1: dict | None, e2: dict | None, e3: dict | None) -> tuple[str
             delta = f"{100.0 * (m2['success_rate'] - m1['success_rate']):+.1f} pp" if (m1 and m2) else "—"
             delta_tex = f"{100.0 * (m2['success_rate'] - m1['success_rate']):+.1f}" if (m1 and m2) else "--"
             md.append(
-                f"| `{p}` | {_fmt_pct(m1['pddl_valid_rate'] if m1 else None)} | "
+                f"| `{_disp(p)}` | {_fmt_pct(m1['pddl_valid_rate'] if m1 else None)} | "
                 f"{_fmt_pct(m1['success_rate'] if m1 else None)} | "
                 f"{_fmt_num(m1['mean_cost_success'] if m1 else None, 1)} | "
                 f"{_fmt_pct(m2['pddl_valid_rate'] if m2 else None)} | "
@@ -81,7 +85,7 @@ def build_tables(e1: dict | None, e2: dict | None, e3: dict | None) -> tuple[str
                 f"{_fmt_num(m2['mean_cost_success'] if m2 else None, 1)} | {delta} |"
             )
             tex.append(
-                f"\\texttt{{{_tex_esc(p)}}} & "
+                f"\\texttt{{{_tex_esc(_disp(p))}}} & "
                 f"{_fmt_pct_tex(m1['pddl_valid_rate'] if m1 else None)} & "
                 f"{_fmt_pct_tex(m1['success_rate'] if m1 else None)} & "
                 f"{_fmt_pct_tex(m2['pddl_valid_rate'] if m2 else None)} & "
@@ -125,11 +129,11 @@ def build_tables(e1: dict | None, e2: dict | None, e3: dict | None) -> tuple[str
                 k, v = max(mB["failure_counts"].items(), key=lambda kv: kv[1])
                 top_fail = f"`{k}` ({v})"
             md.append(
-                f"| `{p}` | {_fmt_pct(mA['success_rate'] if mA else None)} | "
+                f"| `{_disp(p)}` | {_fmt_pct(mA['success_rate'] if mA else None)} | "
                 f"{_fmt_pct(mB['success_rate'] if mB else None)} | {delta} | {top_fail} |"
             )
             tex.append(
-                f"\\texttt{{{_tex_esc(p)}}} & "
+                f"\\texttt{{{_tex_esc(_disp(p))}}} & "
                 f"{_fmt_pct_tex(mA['success_rate'] if mA else None)} & "
                 f"{_fmt_pct_tex(mB['success_rate'] if mB else None)} & {delta_tex} \\\\"
             )
@@ -150,7 +154,7 @@ def plot_overview(e1: dict | None, e2: dict | None, e3: dict | None, out_path: P
         w = 0.36
         ax.bar(x - w / 2, [e1["planners"][p]["success_rate"] for p in planners], w, label="E1: test-ID", color="#1d4e89")
         ax.bar(x + w / 2, [e2["planners"][p]["success_rate"] for p in planners], w, label="E2: test-OOD", color="#c4492c")
-        ax.set_xticks(x, planners)
+        ax.set_xticks(x, [_disp(p) for p in planners])
         ax.tick_params(axis="x", labelrotation=25)
         ax.set_ylim(0, 1.18)
         ax.set_ylabel("MuJoCo Success Rate")
@@ -167,9 +171,9 @@ def plot_overview(e1: dict | None, e2: dict | None, e3: dict | None, out_path: P
         planners = [p for p in rA.get("planners", {}) if p in rB.get("planners", {})]
         x = np.arange(len(planners))
         w = 0.36
-        ax.bar(x - w / 2, [rA["planners"][p]["success_rate"] for p in planners], w, label="Config A (default)", color="#2e7d5b")
-        ax.bar(x + w / 2, [rB["planners"][p]["success_rate"] for p in planners], w, label="Config B (tight)", color="#d9822b")
-        ax.set_xticks(x, planners)
+        ax.bar(x - w / 2, [rA["planners"][p]["success_rate"] for p in planners], w, label="Config A (lifter)", color="#2e7d5b")
+        ax.bar(x + w / 2, [rB["planners"][p]["success_rate"] for p in planners], w, label="Config B (pusher)", color="#d9822b")
+        ax.set_xticks(x, [_disp(p) for p in planners])
         ax.tick_params(axis="x", labelrotation=25)
         ax.set_ylim(0, 1.18)
         ax.set_title("Q2: Robot Capability Shift (E3)")
@@ -186,7 +190,7 @@ def plot_overview(e1: dict | None, e2: dict | None, e3: dict | None, out_path: P
         w = 0.36
         ax.bar(x - w / 2, [src["planners"][p]["pddl_valid_rate"] for p in planners], w, label="PDDL valid", color="#8fb3d9")
         ax.bar(x + w / 2, [src["planners"][p]["success_rate"] for p in planners], w, label="MuJoCo pass", color="#1d4e89")
-        ax.set_xticks(x, planners)
+        ax.set_xticks(x, [_disp(p) for p in planners])
         ax.tick_params(axis="x", labelrotation=25)
         ax.set_ylim(0, 1.18)
         ax.set_title(f"Symbolic vs. Physics Gap ({src.get('name', 'E1')})")
@@ -231,7 +235,7 @@ def plot_family_breakdown(e1: dict | None, e2: dict | None, out_path: Path) -> N
     for i, p in enumerate(planners):
         rates = [agg[(p, f)][0] / agg[(p, f)][1] if (p, f) in agg and agg[(p, f)][1] > 0 else 0.0 for f in fams]
         offset = (i - (len(planners) - 1) / 2.0) * w
-        ax.bar(x + offset, rates, w, label=p, color=COLORS[i % len(COLORS)])
+        ax.bar(x + offset, rates, w, label=_disp(p), color=COLORS[i % len(COLORS)])
     ax.set_xticks(x, fams)
     ax.set_ylim(0, 1.22)
     ax.set_ylabel("MuJoCo Success Rate")

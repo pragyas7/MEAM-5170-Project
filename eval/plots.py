@@ -21,6 +21,12 @@ COLORS = [
     "#4a5568",  # slate grey
 ]
 
+DISPLAY_NAMES = {"oracle": "search_oracle"}
+
+
+def _disp(names: list[str]) -> list[str]:
+    return [DISPLAY_NAMES.get(n, n) for n in names]
+
 
 def plot_planner_bars(summary: dict, path: str | Path) -> Path:
     path = Path(path)
@@ -35,7 +41,7 @@ def plot_planner_bars(summary: dict, path: str | Path) -> Path:
 
     axes[0].bar(x - w / 2, pddl, w, label="PDDL valid", color="#8fb3d9")
     axes[0].bar(x + w / 2, succ, w, label="MuJoCo physics pass", color="#1d4e89")
-    axes[0].set_xticks(x, planners)
+    axes[0].set_xticks(x, _disp(planners))
     axes[0].set_ylim(0, 1.18)
     axes[0].set_ylabel("Rate")
     axes[0].set_title(f"{summary.get('name', '')} · {summary.get('split', '')} (n={summary.get('n', '')})")
@@ -43,7 +49,7 @@ def plot_planner_bars(summary: dict, path: str | Path) -> Path:
 
     calls = [summary["planners"][p]["mean_sim_calls"] for p in planners]
     axes[1].bar(x, calls, width=0.6, color=[COLORS[i % len(COLORS)] for i in range(len(planners))])
-    axes[1].set_xticks(x, planners)
+    axes[1].set_xticks(x, _disp(planners))
     axes[1].set_ylabel("Mean MuJoCo step calls")
     axes[1].set_title("Simulator Calls per Layout")
 
@@ -83,7 +89,7 @@ def plot_failures(summary: dict, path: str | Path) -> Path:
         ax.bar(x, heights, bottom=bottoms, width=0.64, label=reason, color=COLORS[i % len(COLORS)])
         bottoms = bottoms + np.asarray(heights, dtype=float)
 
-    ax.set_xticks(x, planners)
+    ax.set_xticks(x, _disp(planners))
     ax.tick_params(axis="x", labelrotation=22)
     ax.set_ylabel("Failed layouts")
     ax.set_title(f"Failure Breakdown · {summary.get('name', '')}")
@@ -111,7 +117,7 @@ def plot_id_ood(id_summary: dict, ood_summary: dict, path: str | Path) -> Path:
     fig, ax = plt.subplots(figsize=(max(8.0, 1.15 * len(planners) + 2.2), 4.2), dpi=160)
     ax.bar(x - w / 2, r_id, w, label="E1: test-ID (2–3 rooms)", color="#1d4e89")
     ax.bar(x + w / 2, r_ood, w, label="E2: test-OOD (4–5 rooms + multi)", color="#c4492c")
-    ax.set_xticks(x, planners)
+    ax.set_xticks(x, _disp(planners))
     ax.tick_params(axis="x", labelrotation=22)
     ax.set_ylim(0, 1.18)
     ax.set_ylabel("MuJoCo Success Rate")
@@ -156,7 +162,7 @@ def plot_shift(shift_summary: dict, path: str | Path) -> Path:
         offset = (idx - (n_cfg - 1) / 2.0) * w
         ax.bar(x + offset, rates, w, label=label, color=cfg_colors[idx % len(cfg_colors)])
 
-    ax.set_xticks(x, planners)
+    ax.set_xticks(x, _disp(planners))
     ax.tick_params(axis="x", labelrotation=22)
     ax.set_ylim(0, 1.18)
     ax.set_ylabel("MuJoCo Success Rate")

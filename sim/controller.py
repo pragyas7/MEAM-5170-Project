@@ -239,7 +239,15 @@ class MuJoCoController:
 
     def _edge_near_door(self, a: str, b: str) -> bool:
         wa, wb = self.wp_map[a], self.wp_map[b]
-        return wa.kind == "door-mid" or wb.kind == "door-mid"
+        if wa.kind == "door-mid" or wb.kind == "door-mid":
+            return True
+        for d in self.layout.doorways:
+            mx, my = d.center
+            if d.axis == "x" and abs(wa.y - my) < 0.1 and abs(wb.y - my) < 0.1 and min(wa.x, wb.x) < mx < max(wa.x, wb.x):
+                return True
+            if d.axis == "y" and abs(wa.x - mx) < 0.1 and abs(wb.x - mx) < 0.1 and min(wa.y, wb.y) < my < max(wa.y, wb.y):
+                return True
+        return False
 
     def _box_near_wp(self, wp_name: str, *, exclude: set[str] | None = None) -> str | None:
         wp = self.wp_map[wp_name]
@@ -280,15 +288,17 @@ class MuJoCoController:
         start = self.arm_target
         dur = 0.55
         steps = max(10, int(round(dur / self.cfg.timestep)))
-        front_box = self._box_in_front() if c2 == "extended-low" else None
+        front_box = self._box_in_front()
         _, _, th0 = self.robot_pose()
+        # Hold strict cardinal heading gently so arm extension never twists the base
+        hold_th = round(th0 / (0.5 * math.pi)) * (0.5 * math.pi)
         cost = 0.0
         peak = 0.0
         for k in range(steps):
             u = _smooth_step((k + 1) / steps)
             self.arm_target = start + u * (target - start)
             _, _, th_c = self.robot_pose()
-            w_hold = max(-self.rb.w_max, min(self.rb.w_max, 5.0 * _wrap(th0 - th_c)))
+            w_hold = max(-self.rb.w_max, min(self.rb.w_max, 4.5 * _wrap(hold_th - th_c)))
             cost += self._step_sim(0.0, w_hold)
             reason, msg, pf = self._inspect_contacts(allowed_box=front_box, action_name=f"move-arm({c1}->{c2})")
             peak = max(peak, pf)
@@ -465,7 +475,7 @@ class MuJoCoController:
             bx, by, _ = self.box_pose(box_at_b)
             half_along = 0.5 * (bobj.sx if travel_h in ("east", "west") else bobj.sy)
             # Always leave room for full arm extension so move-arm(stowed->extended-low) never rams the box into walls!
-            standoff = 0.5 * self.rb.length + self.rb.arm_extra + half_along + 0.04
+            standoff = 0.5 * self.rb.length + self.rb.arm_extra + half_along + 0.06
             goal_x = bx - standoff * dx
             goal_y = by - standoff * dy
             allowed_box = box_at_b
@@ -481,25 +491,42 @@ class MuJoCoController:
         dist_total = math.hypot(goal_x - rx0, goal_y - ry0)
         # Only lock steering strictly straight when ACTUALLY traversing a doorway or alcove interior
         tight_passage = near_door or wp_b.kind == "alcove" or self.wp_map[a].kind in ("alcove", "door-mid")
-        v_cap = min(self.rb.v_max, 0.36) if (tight_passage and self.held_box is not None) else self.rb.v_max
-        max_time = max(2.2, dist_total / max(0.15, 0.45 * v_cap) + 2.6)
+        v_cap = min(self.rb.v_max, 0.34) if (tight_passage and self.held_box is not None) else self.rb.v_max
+        extra_t = 3.6 if self.held_box is not None else 2.6
+        max_time = max(2.4, dist_total / max(0.15, 0.45 * v_cap) + extra_t)
         max_steps = int(round(max_time / self.cfg.timestep))
         cost = 0.0
         peak = 0.0
 
         # If robot approaches a door-approach or alcove-mouth while holding a box, stop slightly short
         # of the doorway threshold so the cantilevered box enters straight AFTER aligning on centerline.
-        if self.held_box is not None and not place_box_at_target and not backward and wp_b.kind in ("door-approach", "alcove-mouth"):
+        if (
+            self.held_box is not None
+            and not place_box_at_target
+            and not backward
+            and wp_b.kind in ("door-approach", "alcove-mouth")
+            and math.hypot(tx - self.wp_map[a].x, ty - self.wp_map[a].y) > 0.75
+        ):
             hb = self.box_specs[self.held_box]
             half_along = 0.5 * (hb.sx if facing_h in ("east", "west") else hb.sy)
-            # Keep box front just shy of the wall opening (wall is 0.55 m ahead of approach wp)
-            retract = max(0.0, (0.5 * self.rb.length + self.arm_target + half_along + 0.06) - 0.50)
+            # Keep box front face shy of the wall opening (wall face is ~0.55 m ahead of approach wp)
+            retract = max(0.0, (0.5 * self.rb.length + self.arm_target + 2.0 * half_along + 0.10) - 0.50)
             goal_x = tx - retract * fdx
             goal_y = ty - retract * fdy
 
+        # Pre-align heading cleanly onto target_th before entering a tight passage or moving a held box
+        if tight_passage or self.held_box is not None:
+            for _ in range(90):
+                _, _, th_pre = self.robot_pose()
+                e_pre = _wrap(target_th - th_pre)
+                if abs(e_pre) < 0.012:
+                    break
+                cost += self._step_sim(0.0, max(-self.rb.w_max, min(self.rb.w_max, 4.5 * e_pre)))
+
+        use_box_target = self.held_box is not None and (place_box_at_target or wp_b.kind == "alcove")
         for k in range(max_steps):
             rx, ry, th = self.robot_pose()
-            if self.held_box is not None and (place_box_at_target or wp_b.kind == "alcove"):
+            if use_box_target:
                 bx_now, by_now, _ = self.box_pose(self.held_box)
                 ex = tx - bx_now
                 ey = ty - by_now
@@ -509,41 +536,54 @@ class MuJoCoController:
             dist = math.hypot(ex, ey)
             along = ex * dx + ey * dy
             lat = -ex * dy + ey * dx
-            lat_tol = 0.04 if (not tight_passage) else 0.08
-            if (dist < 0.04) or (abs(along) < 0.035 and abs(lat) < lat_tol):
-                # Snap final heading cleanly onto target_th (< 0.6 deg) before returning
-                for _ in range(140):
+            if use_box_target and not tight_passage:
+                lat_tol = 0.08
+            elif tight_passage:
+                lat_tol = 0.03
+            elif wp_b.kind in ("door-approach", "alcove-mouth"):
+                lat_tol = 0.025
+            else:
+                lat_tol = 0.05
+            reached = (dist < 0.03) or (abs(along) < 0.035 and abs(lat) < lat_tol) or (
+                along <= 0.015 and abs(lat) < min(0.08, lat_tol + 0.035)
+            )
+            if reached:
+                # Brake smoothly and snap final heading cleanly onto target_th (< 0.5 deg) before returning
+                for k_settle in range(140):
                     _, _, th_f = self.robot_pose()
                     e_th = _wrap(target_th - th_f)
-                    if abs(e_th) < 0.01:
+                    spd = math.hypot(float(self.data.qvel[0]), float(self.data.qvel[1]))
+                    if abs(e_th) < 0.008 and spd < 0.02 and k_settle >= 8:
                         break
-                    cost += self._step_sim(0.0, max(-self.rb.w_max, min(self.rb.w_max, 5.0 * e_th)))
+                    cost += self._step_sim(0.0, max(-self.rb.w_max, min(self.rb.w_max, 4.5 * e_th)))
                 self._step_sim(0.0, 0.0)
                 return ActionOutcome(True, message=f"drove {a}->{b}", sim_time=(k + 1) * self.cfg.timestep, cost=cost, peak_contact_force=peak)
 
             if backward:
                 speed = min(v_cap, max(0.12, 2.0 * abs(along)))
                 v_cmd = -math.copysign(speed, along)
-                if tight_passage or self.held_box is not None:
+                if tight_passage and self.held_box is not None:
                     desired_th = target_th
                 else:
-                    desired_th = target_th + max(-0.10, min(0.10, 0.45 * lat * (1.0 if along >= 0 else -1.0)))
-                w_cmd = max(-self.rb.w_max, min(self.rb.w_max, 5.5 * _wrap(desired_th - th)))
+                    lat_gain = 0.45 if self.held_box is not None else 0.55
+                    desired_th = target_th + max(-0.10, min(0.10, lat_gain * lat * (1.0 if along >= 0 else -1.0)))
+                w_cmd = max(-self.rb.w_max, min(self.rb.w_max, 5.0 * _wrap(desired_th - th)))
             else:
-                if abs(lat) > 0.05 and not tight_passage and dist > 0.20:
+                if abs(lat) > 0.03 and not tight_passage and along > 0.20:
                     aim_th = math.atan2(ey, ex)
                     err_aim = _wrap(aim_th - th)
                     v_cmd = min(v_cap, max(0.08, 1.6 * dist * max(0.0, math.cos(err_aim))))
-                    w_cmd = max(-self.rb.w_max, min(self.rb.w_max, 4.0 * err_aim))
+                    w_cmd = max(-self.rb.w_max, min(self.rb.w_max, 4.5 * err_aim))
                 elif tight_passage and self.held_box is not None:
                     speed = min(v_cap, max(0.12, 2.0 * abs(along)))
                     v_cmd = math.copysign(speed, along)
                     desired_th = target_th
-                    w_cmd = max(-self.rb.w_max, min(self.rb.w_max, 5.5 * _wrap(desired_th - th)))
+                    w_cmd = max(-self.rb.w_max, min(self.rb.w_max, 5.0 * _wrap(desired_th - th)))
                 else:
                     speed = min(v_cap, max(0.12, 2.0 * abs(along)))
                     v_cmd = math.copysign(speed, along)
-                    desired_th = target_th + max(-0.18, min(0.18, 1.1 * lat * (1.0 if along >= 0 else -1.0)))
+                    max_ang = 0.06 if tight_passage else 0.18
+                    desired_th = target_th + max(-max_ang, min(max_ang, 1.0 * lat * (1.0 if along >= 0 else -1.0)))
                     w_cmd = max(-self.rb.w_max, min(self.rb.w_max, 5.0 * _wrap(desired_th - th)))
             cost += self._step_sim(v_cmd, w_cmd)
 
@@ -556,9 +596,19 @@ class MuJoCoController:
             if reason:
                 return ActionOutcome(False, reason, msg, (k + 1) * self.cfg.timestep, cost, peak)
 
-        rx, ry, _ = self.robot_pose()
-        rem = math.hypot(goal_x - rx, goal_y - ry)
+        if use_box_target:
+            bx_end, by_end, _ = self.box_pose(self.held_box)
+            rem = math.hypot(tx - bx_end, ty - by_end)
+        else:
+            rx, ry, _ = self.robot_pose()
+            rem = math.hypot(goal_x - rx, goal_y - ry)
         if rem <= self.cfg.waypoint_tol:
+            for _ in range(80):
+                _, _, th_f = self.robot_pose()
+                e_th = _wrap(target_th - th_f)
+                if abs(e_th) < 0.015:
+                    break
+                cost += self._step_sim(0.0, max(-self.rb.w_max, min(self.rb.w_max, 8.0 * e_th)))
             return ActionOutcome(True, message=f"drove {a}->{b}", sim_time=max_steps * self.cfg.timestep, cost=cost, peak_contact_force=peak)
         return ActionOutcome(
             False,
@@ -595,26 +645,33 @@ class MuJoCoController:
                 0.0,
             )
 
-        # Close jaws and engage MuJoCo weld + lift (holding heading steady)
+        # Close jaws and engage MuJoCo weld + lift (aligning strictly to cardinal 90 deg first)
+        cardinal_th = round(th / (0.5 * math.pi)) * (0.5 * math.pi)
         self.hand_open = False
         self.finger_target = -0.01
         cost = 0.0
-        for _ in range(15):
+        for _ in range(40):
             _, _, th_now = self.robot_pose()
-            w_hold = max(-self.rb.w_max, min(self.rb.w_max, 5.0 * _wrap(th - th_now)))
+            err_g = _wrap(cardinal_th - th_now)
+            if abs(err_g) < 0.006:
+                break
+            raw_wg = 4.5 * err_g
+            if abs(raw_wg) < 0.25 and abs(err_g) > 0.015:
+                raw_wg = math.copysign(0.25, err_g)
+            w_hold = max(-self.rb.w_max, min(self.rb.w_max, raw_wg))
             cost += self._step_sim(0.0, w_hold)
 
         # Configure MuJoCo weld: parallel jaws square the box cleanly to nearest 90 deg relative to palm
         wid = self.box_weld_ids[obj_name]
-        half_along = 0.5 * (bobj.sx if abs(math.cos(th)) > 0.5 else bobj.sy)
+        half_along = 0.5 * (bobj.sx if abs(math.cos(cardinal_th)) > 0.5 else bobj.sy)
         rel_x = half_along + 0.04
         bx_g, by_g, box_yaw = self.box_pose(obj_name)
         palm_pos = self.data.xpos[self.palm_body_id]
         palm_yaw = _quat_yaw(self.data.xquat[self.palm_body_id])
-        # Preserve small lateral offset inside tight doorways/alcoves so weld doesn't snap box sideways into a jamb
+        # Center box cleanly on gripper axis so carried box stays symmetric inside tight passages
         cp, sp = math.cos(palm_yaw), math.sin(palm_yaw)
         rel_y = -(bx_g - float(palm_pos[0])) * sp + (by_g - float(palm_pos[1])) * cp
-        rel_y = max(-0.08, min(0.08, rel_y)) if self.wp_map[loc].kind in ("door-mid", "alcove") else 0.0
+        rel_y = max(-0.015, min(0.015, rel_y)) if self.wp_map[loc].kind in ("door-mid", "alcove") else 0.0
         dyaw = _wrap(box_yaw - palm_yaw)
         dyaw = round(dyaw / (0.5 * math.pi)) * (0.5 * math.pi)
         q_rel = np.array([math.cos(0.5 * dyaw), 0.0, 0.0, math.sin(0.5 * dyaw)], dtype=float)
@@ -779,11 +836,16 @@ class MuJoCoController:
             ey = wp_b.y - by
             along = ex * dx + ey * dy
             if along <= 0.06:
+                # Briefly back off ~5 cm so the palm cleanly breaks contact before retracting/turning
+                for _ in range(18):
+                    _, _, th_b = self.robot_pose()
+                    w_b = max(-self.rb.w_max, min(self.rb.w_max, 4.0 * _wrap(target_th - th_b)))
+                    cost += self._step_sim(-0.28, w_b)
                 self._step_sim(0.0, 0.0)
                 return ActionOutcome(
                     True,
                     message=f"pushed {obj_name} {a}->{b}",
-                    sim_time=(k + 1) * self.cfg.timestep,
+                    sim_time=(k + 19) * self.cfg.timestep,
                     cost=cost,
                     peak_contact_force=peak,
                 )

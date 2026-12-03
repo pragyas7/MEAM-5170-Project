@@ -1,0 +1,19 @@
+{
+  "model": "Qwen/Qwen2.5-3B-Instruct",
+  "data_path": "data/out/hier_train_A.sft.jsonl",
+  "output_dir": "runs/sft_3090_hier_A",
+  "load_in_4bit": false,
+  "lora_r": 16,
+  "lora_alpha": 32,
+  "lora_dropout": 0.05,
+  "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+  "max_length": 1024,
+  "batch_size": 2,
+  "grad_accum": 4,
+  "learning_rate": 0.0002,
+  "max_steps": 80,
+  "warmup_ratio": 0.08,
+  "logging_steps": 10,
+  "save_steps": 40,
+  "seed": 0
+}

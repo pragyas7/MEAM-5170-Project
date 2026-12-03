@@ -184,8 +184,8 @@ def build_mjcf(layout: Layout, sim_cfg: SimConfig | None = None) -> str:
       <freejoint name="robot_root"/>
       <geom name="robot_chassis" type="box" size="{half_l:.4f} {chassis_half_w:.4f} {CHASSIS_HALF_H:.4f}"
             mass="24.0" rgba="0.13 0.31 0.56 1" friction="0.2 0.005 0.0001" contype="1" conaffinity="1"/>
-      <!-- Rear battery counterweight keeps drive wheels firmly planted when carrying heavy boxes -->
-      <geom name="robot_battery" type="box" pos="-{0.55 * half_l:.4f} 0 -0.02"
+      <!-- Battery counterweight centered over drive axle for balanced wheel traction -->
+      <geom name="robot_battery" type="box" pos="0 0 -0.02"
             size="{0.30 * half_l:.4f} {0.75 * chassis_half_w:.4f} 0.045"
             mass="18.0" rgba="0.10 0.24 0.44 1" contype="0" conaffinity="0"/>
       <!-- Front bumper indicator & LiDAR puck (visual heading cue) -->
@@ -194,10 +194,10 @@ def build_mjcf(layout: Layout, sim_cfg: SimConfig | None = None) -> str:
       <geom name="robot_lidar" type="cylinder" pos="-0.06 0 {CHASSIS_HALF_H + 0.04:.4f}"
             size="0.065 0.04" rgba="0.16 0.20 0.26 1" contype="0" conaffinity="0"/>
 
-      <!-- Low-friction front and rear support casters (priority=1 overrides ground friction) -->
-      <geom name="caster_front" type="sphere" pos="{caster_x:.4f} 0 -{CHASSIS_Z - 0.041:.4f}" size="0.04"
+      <!-- Low-friction front and rear support casters (3 mm clearance so both drive wheels always carry load) -->
+      <geom name="caster_front" type="sphere" pos="{caster_x:.4f} 0 -{CHASSIS_Z - 0.043:.4f}" size="0.04"
             mass="0.3" priority="1" friction="0.001 0.0001 0.0001" rgba="0.3 0.3 0.3 1" contype="1" conaffinity="1"/>
-      <geom name="caster_rear" type="sphere" pos="-{caster_x:.4f} 0 -{CHASSIS_Z - 0.041:.4f}" size="0.04"
+      <geom name="caster_rear" type="sphere" pos="-{caster_x:.4f} 0 -{CHASSIS_Z - 0.043:.4f}" size="0.04"
             mass="0.3" priority="1" friction="0.001 0.0001 0.0001" rgba="0.3 0.3 0.3 1" contype="1" conaffinity="1"/>
 
       <!-- Left & right differential-drive wheels (priority=1 gives high rubber traction) -->
@@ -227,13 +227,13 @@ def build_mjcf(layout: Layout, sim_cfg: SimConfig | None = None) -> str:
                 rgba="0.24 0.28 0.34 1" contype="1" conaffinity="1"/>
 
           <body name="finger_left" pos="-0.01 0.09 0">
-            <joint name="jnt_finger_left" type="slide" axis="0 1 0" range="-0.075 0.10" damping="2.0"/>
+            <joint name="jnt_finger_left" type="slide" axis="0 1 0" range="-0.075 0.15" damping="2.0"/>
             <geom name="geom_finger_left" type="box" pos="-0.045 0 0"
                   size="0.045 0.014 0.032" mass="0.08"
                   rgba="0.92 0.56 0.16 1" contype="1" conaffinity="1" friction="1.0 0.01 0.001"/>
           </body>
           <body name="finger_right" pos="-0.01 -0.09 0">
-            <joint name="jnt_finger_right" type="slide" axis="0 -1 0" range="-0.075 0.10" damping="2.0"/>
+            <joint name="jnt_finger_right" type="slide" axis="0 -1 0" range="-0.075 0.15" damping="2.0"/>
             <geom name="geom_finger_right" type="box" pos="-0.045 0 0"
                   size="0.045 0.014 0.032" mass="0.08"
                   rgba="0.92 0.56 0.16 1" contype="1" conaffinity="1" friction="1.0 0.01 0.001"/>
@@ -263,8 +263,8 @@ def build_mjcf(layout: Layout, sim_cfg: SimConfig | None = None) -> str:
     <velocity name="act_wheel_right" joint="jnt_wheel_right" kv="24.0" forcerange="-45 45"/>
     <position name="act_arm_extend" joint="jnt_arm_extend" kp="800" kv="50" ctrlrange="0 {rb.arm_extra:.4f}" forcerange="-200 200"/>
     <position name="act_arm_lift" joint="jnt_arm_lift" kp="2200" kv="90" ctrlrange="0 0.06" forcerange="-350 350"/>
-    <position name="act_finger_left" joint="jnt_finger_left" kp="80" kv="8" ctrlrange="-0.075 0.10" forcerange="-25 25"/>
-    <position name="act_finger_right" joint="jnt_finger_right" kp="80" kv="8" ctrlrange="-0.075 0.10" forcerange="-25 25"/>
+    <position name="act_finger_left" joint="jnt_finger_left" kp="80" kv="8" ctrlrange="-0.075 0.15" forcerange="-25 25"/>
+    <position name="act_finger_right" joint="jnt_finger_right" kp="80" kv="8" ctrlrange="-0.075 0.15" forcerange="-25 25"/>
   </actuator>
 </mujoco>
 """

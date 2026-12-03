@@ -97,7 +97,15 @@ def main() -> None:
         task_type="CAUSAL_LM",
     )
 
-    ds = Dataset.from_list([{"messages": r["messages"]} for r in rows]).shuffle(seed=int(cfg.get("seed", 0)))
+    # Format as explicit prompt/completion so TRL computes loss ONLY on the assistant response
+    # (never wasting gradient memorizing static PDDL domain text).
+    formatted = []
+    for r in rows:
+        msgs = r["messages"]
+        prompt_str = tokenizer.apply_chat_template(msgs[:-1], tokenize=False, add_generation_prompt=True)
+        comp_str = msgs[-1]["content"] + (tokenizer.eos_token or "")
+        formatted.append({"prompt": prompt_str, "completion": comp_str})
+    ds = Dataset.from_list(formatted).shuffle(seed=int(cfg.get("seed", 0)))
 
     sft_kwargs = dict(
         output_dir=cfg["output_dir"],
@@ -118,11 +126,14 @@ def main() -> None:
         seed=int(cfg.get("seed", 0)),
         report_to="none",
         max_length=int(cfg.get("max_length", 2560)),
+        completion_only_loss=True,
     )
     try:
         train_args = SFTConfig(**sft_kwargs)
     except TypeError:
-        sft_kwargs["max_seq_length"] = sft_kwargs.pop("max_length")
+        sft_kwargs.pop("completion_only_loss", None)
+        if "max_length" in sft_kwargs:
+            sft_kwargs["max_seq_length"] = sft_kwargs.pop("max_length")
         train_args = SFTConfig(**sft_kwargs)
 
     trainer = SFTTrainer(
