@@ -12,14 +12,17 @@ from __future__ import annotations
 
 import gc
 import json
+import os
 import time
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 from env.layout_generator import load_split, with_robot
 from env.models import Layout, RobotSpec
+from env.pddl import scenario_record
 from eval.metrics import summarize
 from eval.plots import plot_failures, plot_planner_bars, plot_shift
-from planner.generate_plans import LLMError, build_client
+from planner.generate_plans import LLMError, build_client, build_messages, parse_response
 from planner.repair import run_llm_with_repair
 from planner.symbolic import candidate_plans, naive_plan
 from sim.config import SimConfig, load_robot_config
@@ -135,6 +138,112 @@ def run_one(
     raise ValueError(f"Unknown planner {planner!r}")
 
 
+def _symbolic_worker(task: tuple[Layout, str, SimConfig]) -> RolloutResult:
+    lay, planner, sim_cfg = task
+    return run_one(lay, planner, sim_cfg)
+
+
+def _verify_worker(task: tuple[Layout, list[list[str]], SimConfig]) -> RolloutResult:
+    lay, plan, sim_cfg = task
+    return verify_plan_mujoco(lay, plan, sim_cfg)
+
+
+def _run_batched_llm(
+    layouts: list[Layout],
+    planner: str,
+    sim_cfg: SimConfig,
+    *,
+    K: int,
+    client,
+    batch_size: int = 4,
+    reveal_narrow: bool = False,
+) -> list[RolloutResult]:
+    """Run up to `K` rounds of batched LLM generation + parallel MuJoCo verification."""
+    fewshot = not planner.startswith("tuned")
+    rounds = K if (planner == "llm_repair" or planner.endswith("_repair")) else 1
+    scs = [scenario_record(lay, reveal_narrow=reveal_narrow) for lay in layouts]
+    histories: list[list[dict]] = [[] for _ in layouts]
+    results: list[RolloutResult | None] = [None] * len(layouts)
+    total_sim_calls = [0] * len(layouts)
+    t_starts = [time.perf_counter()] * len(layouts)
+    active = list(range(len(layouts)))
+    cpu_workers = min(8, os.cpu_count() or 1)
+
+    for attempt in range(1, max(1, rounds) + 1):
+        if not active:
+            break
+        system = ""
+        msgs_list: list[list[dict]] = []
+        for idx in active:
+            sys_p, msgs = build_messages(
+                scs[idx],
+                history=histories[idx] if histories[idx] else None,
+                fewshot=fewshot,
+                physics_hint=True,
+                include_domain=True,
+            )
+            system = sys_p
+            msgs_list.append(msgs)
+
+        cur_bs = batch_size if attempt == 1 else max(1, min(2, batch_size))
+        t_gen = time.perf_counter()
+        outputs = client.complete_batch(system, msgs_list, batch_size=cur_bs)
+        per_item_gen = (time.perf_counter() - t_gen) / max(1, len(active))
+
+        parsed_list = [parse_response(raw) for raw, _ in outputs]
+        to_verify: list[tuple[int, str, list[list[str]]]] = []
+        next_active: list[int] = []
+
+        for pos, idx in enumerate(active):
+            raw, _ = outputs[pos]
+            gen = parsed_list[pos]
+            if gen["parse_errors"] or not gen["plan"]:
+                err_msg = "; ".join(gen["parse_errors"]) if gen["parse_errors"] else "empty <plan> block"
+                res = RolloutResult(
+                    success=False,
+                    pddl_valid=False,
+                    failure_reason="malformed_plan",
+                    failed_step=0,
+                    message=f"Parse error: {err_msg}",
+                    total_cost=0.0,
+                    sim_time=0.0,
+                    wall_time=(time.perf_counter() - t_starts[idx]) if attempt > 1 else per_item_gen,
+                    sim_calls=total_sim_calls[idx],
+                    plan_length=len(gen["plan"]),
+                    attempts=attempt,
+                    plan=gen["plan"],
+                    raw_response=raw,
+                )
+                results[idx] = res
+                histories[idx].append({"response": raw, "feedback": res.message})
+                next_active.append(idx)
+            else:
+                to_verify.append((idx, raw, gen["plan"]))
+
+        if to_verify:
+            tasks = [(layouts[idx], plan, sim_cfg) for idx, _, plan in to_verify]
+            if len(tasks) >= 4 and cpu_workers > 1:
+                with ProcessPoolExecutor(max_workers=cpu_workers) as pool:
+                    verified = list(pool.map(_verify_worker, tasks))
+            else:
+                verified = [_verify_worker(t) for t in tasks]
+
+            for (idx, raw, _), res in zip(to_verify, verified):
+                total_sim_calls[idx] += res.sim_calls
+                res.attempts = attempt
+                res.sim_calls = total_sim_calls[idx]
+                res.wall_time = (time.perf_counter() - t_starts[idx]) if attempt > 1 else (per_item_gen + res.wall_time)
+                res.raw_response = raw
+                results[idx] = res
+                if not res.success:
+                    histories[idx].append({"response": raw, "feedback": res.feedback_text()})
+                    next_active.append(idx)
+
+        active = next_active
+
+    return [r for r in results if r is not None]
+
+
 def _run_split(
     spec: dict,
     layouts: list[Layout],
@@ -151,20 +260,10 @@ def _run_split(
     out_dir.mkdir(parents=True, exist_ok=True)
     sim_cfg = SimConfig()
 
+    max_tokens = int(spec.get("max_tokens", 2048))
     base_client = None
     llm_err = None
     any_llm = False
-    if any(p.startswith("llm") for p in planners):
-        try:
-            base_client = build_client(
-                spec.get("llm_provider", "auto"),
-                model=spec.get("model"),
-                base_url=spec.get("base_url"),
-            )
-            any_llm = True
-        except LLMError as exc:
-            llm_err = str(exc)
-
     by_planner: dict[str, list[dict]] = {}
     skipped: list[dict] = []
     active_adapter_path: str | None = None
@@ -174,9 +273,25 @@ def _run_split(
         for name in planners:
             client = None
             if name.startswith("llm"):
-                if base_client is None:
+                if llm_err is not None:
                     skipped.append({"planner": name, "reason": llm_err})
                     continue
+                if base_client is None:
+                    _release_client(active_adapter_client)
+                    active_adapter_client = None
+                    active_adapter_path = None
+                    try:
+                        base_client = build_client(
+                            spec.get("llm_provider", "auto"),
+                            model=spec.get("model"),
+                            base_url=spec.get("base_url"),
+                            max_tokens=max_tokens,
+                        )
+                        any_llm = True
+                    except LLMError as exc:
+                        llm_err = str(exc)
+                        skipped.append({"planner": name, "reason": llm_err})
+                        continue
                 client = base_client
             elif name.startswith("tuned"):
                 adapter = _adapter_for(name, spec)
@@ -184,7 +299,7 @@ def _run_split(
                     skipped.append({"planner": name, "reason": f"missing adapter {adapter}"})
                     continue
                 if adapter != active_adapter_path:
-                    if base_client is not None and not any(p.startswith("llm") for p in planners[planners.index(name) :]):
+                    if base_client is not None:
                         _release_client(base_client)
                         base_client = None
                     _release_client(active_adapter_client)
@@ -195,6 +310,7 @@ def _run_split(
                             spec.get("tuned_provider", "hf"),
                             model=spec.get("model"),
                             adapter=adapter,
+                            max_tokens=max_tokens,
                         )
                         active_adapter_path = adapter
                         any_llm = True
@@ -204,8 +320,23 @@ def _run_split(
                 client = active_adapter_client
 
             records: list[dict] = []
-            for idx, lay in enumerate(layouts):
-                res = run_one(lay, name, sim_cfg, K=K, client=client)
+            cpu_workers = min(8, os.cpu_count() or 1)
+            if name in ("naive", "oracle") and len(layouts) >= 4 and cpu_workers > 1:
+                with ProcessPoolExecutor(max_workers=cpu_workers) as pool:
+                    res_list = list(pool.map(_symbolic_worker, [(lay, name, sim_cfg) for lay in layouts]))
+            elif client is not None and hasattr(client, "complete_batch"):
+                res_list = _run_batched_llm(
+                    layouts,
+                    name,
+                    sim_cfg,
+                    K=K,
+                    client=client,
+                    batch_size=int(spec.get("eval_batch_size", 4)),
+                )
+            else:
+                res_list = [run_one(lay, name, sim_cfg, K=K, client=client) for lay in layouts]
+
+            for idx, (lay, res) in enumerate(zip(layouts, res_list)):
                 row = res.to_dict()
                 row["index"] = idx
                 row["id"] = lay.id

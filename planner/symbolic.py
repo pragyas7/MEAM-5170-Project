@@ -13,6 +13,7 @@ Provides:
 from __future__ import annotations
 
 import heapq
+import itertools
 import math
 from typing import Literal
 
@@ -398,12 +399,45 @@ def _choose_box_mode(layout: Layout, box: BoxState, mode: Mode) -> Literal["gras
     return "grasp" if can_grasp else "push"
 
 
+def _retreat_after_drop(acts: list[list[str]], state: PDDLState, blocked_wps: set[str]) -> tuple[list[list[str]], PDDLState]:
+    """Step back one edge after dropping a box so the robot never drives forward through it."""
+    last_drive = None
+    for a in reversed(acts):
+        if a[0] in ("drive-forward", "push"):
+            last_drive = a
+            break
+        if a[0] == "drive-backward":
+            return acts, state
+    if last_drive is None:
+        return acts, state
+    if last_drive[0] == "drive-forward":
+        prev_wp, cur_wp, h = last_drive[1], last_drive[2], last_drive[3]
+    else:
+        prev_wp, cur_wp, h = last_drive[2], last_drive[3], last_drive[4]
+    if cur_wp != state.robot_at or h != state.facing or prev_wp in blocked_wps:
+        return acts, state
+    out = list(acts)
+    st = state.copy()
+    if not st.hand_open:
+        out.append(["open-hand"])
+        st.hand_open = True
+        st.holding.clear()
+    if st.arm_at == "extended-low":
+        out.append(["move-arm", "extended-low", "stowed"])
+        st.arm_at = "stowed"
+    opp = OPPOSITE[h]
+    out.append(["drive-backward", cur_wp, prev_wp, h, opp])
+    st.robot_at = prev_wp
+    return out, st
+
+
 def _clear_blocker(
     layout: Layout,
     adj: dict[str, list[tuple[str, str, float, float]]],
     state: PDDLState,
     blocker: BoxState,
     goal_wps: set[str],
+    robot_goals: list,
     *,
     no_turn: set[str],
     no_turn_arm: set[str],
@@ -413,7 +447,7 @@ def _clear_blocker(
     """Move a doorway-blocking box out of its doorway onto a clear off-path waypoint."""
     b_wp = state.obj_at[blocker.name]
     wp_map = {w.name: w for w in layout.waypoints}
-    # Prefer spots/zones/alcoves first (off the main doorway-to-center axis), then room centers not in goal_wps
+    # Prefer leaf/degree-1 spots/alcoves (never lie on a bridge!) over intermediate spots, then room centers
     candidates = [
         w.name
         for w in layout.waypoints
@@ -423,12 +457,18 @@ def _clear_blocker(
     ]
     bx, by = wp_map[b_wp].x, wp_map[b_wp].y
     kind_rank = {"spot": 0, "zone": 0, "alcove": 1, "room-center": 2}
-    candidates.sort(key=lambda n: (kind_rank.get(wp_map[n].kind, 3), math.hypot(wp_map[n].x - bx, wp_map[n].y - by)))
+    candidates.sort(
+        key=lambda n: (
+            0 if len(adj[n]) <= 1 else 1,
+            kind_rank.get(wp_map[n].kind, 3),
+            math.hypot(wp_map[n].x - bx, wp_map[n].y - by),
+        )
+    )
 
     chosen = _choose_box_mode(layout, blocker, mode)
     order = [chosen, "push" if chosen == "grasp" else "grasp"] if mode == "auto" else [chosen]
     for m in order:
-        for dst in candidates[:8]:
+        for dst in candidates[:12]:
             fn = _transport_box_push if m == "push" else _transport_box_grasp
             res = fn(
                 adj,
@@ -442,53 +482,52 @@ def _clear_blocker(
                 respect_door_width=False,  # blocker is already inside the door and sized to fit out
                 margin=layout.robot.margin,
             )
-            if res is not None:
-                return res
+            if res is None:
+                continue
+            acts, nxt_state = _retreat_after_drop(res[0], res[1], {dst})
+            # Verify dropping at `dst` does not trap the robot from reaching any robot_goal
+            if robot_goals:
+                occupied = {nxt_state.obj_at[b.name] for b in layout.state.boxes}
+                ok = True
+                test_st = nxt_state
+                for rg in robot_goals:
+                    chk = _move_robot_only(
+                        adj,
+                        test_st,
+                        rg.waypoint,
+                        no_turn=no_turn,
+                        no_turn_arm=no_turn_arm,
+                        blocked_wps=occupied,
+                        respect_arm_turn=respect_arm_turn,
+                    )
+                    if chk is None:
+                        ok = False
+                        break
+                    test_st = chk[1]
+                if not ok:
+                    continue
+            return acts, nxt_state
     return None
 
 
-def solve_symbolic(
+def _solve_box_sequence(
     layout: Layout,
+    adj: dict[str, list[tuple[str, str, float, float]]],
+    init_state: PDDLState,
+    box_goals: list,
+    robot_goals: list,
     *,
-    mode: Mode = "auto",
-    respect_arm_turn: bool = True,
-    respect_blockers: bool = True,
-    respect_door_width: bool = True,
+    mode: Mode,
+    no_turn: set[str],
+    no_turn_arm: set[str],
+    respect_arm_turn: bool,
+    respect_blockers: bool,
+    respect_door_width: bool,
 ) -> list[list[str]] | None:
-    """Generate a PDDL plan under the chosen physical awareness knobs."""
-    problem = layout_to_symbolic(layout)
-    adj = _build_adj(layout)
-    state = initial_state(problem)
-    no_turn = set(layout.no_turn)
-    no_turn_arm = set(layout.no_turn_arm)
+    state = init_state.copy()
     plan: list[list[str]] = []
 
-    box_goals = [a for a in layout.goal.atoms if a.kind == "box_at"]
-    robot_goals = [a for a in layout.goal.atoms if a.kind == "robot_at"]
-    goal_wps = {a.waypoint for a in layout.goal.atoms}
-
-    # 1. Clear any doorway blocker if respect_blockers is on and it isn't itself a box_goal
-    goal_box_names = {a.object for a in box_goals}
-    if respect_blockers:
-        for b in layout.state.boxes:
-            if b.blocking and b.name not in goal_box_names:
-                cleared = _clear_blocker(
-                    layout,
-                    adj,
-                    state,
-                    b,
-                    goal_wps,
-                    no_turn=no_turn,
-                    no_turn_arm=no_turn_arm,
-                    respect_arm_turn=respect_arm_turn,
-                    mode=mode,
-                )
-                if cleared is not None:
-                    acts, state = cleared
-                    plan.extend(acts)
-
-    # 2. Relocate each goal box
-    for atom in box_goals:
+    for g_idx, atom in enumerate(box_goals):
         assert atom.object is not None
         box = layout.state.box(atom.object)
         other_boxes = {state.obj_at[b.name] for b in layout.state.boxes if b.name != box.name} if respect_blockers else set()
@@ -514,9 +553,11 @@ def solve_symbolic(
         if moved is None:
             return None
         acts, state = moved
+        has_more = (g_idx + 1 < len(box_goals)) or bool(robot_goals)
+        if has_more and respect_blockers:
+            acts, state = _retreat_after_drop(acts, state, other_boxes)
         plan.extend(acts)
 
-    # 3. Move robot to robot_at goal (if any)
     for atom in robot_goals:
         occupied = {state.obj_at[b.name] for b in layout.state.boxes} if respect_blockers else set()
         moved = _move_robot_only(
@@ -532,6 +573,72 @@ def solve_symbolic(
             return None
         acts, state = moved
         plan.extend(acts)
+    return plan
+
+
+def solve_symbolic(
+    layout: Layout,
+    *,
+    mode: Mode = "auto",
+    respect_arm_turn: bool = True,
+    respect_blockers: bool = True,
+    respect_door_width: bool = True,
+) -> list[list[str]] | None:
+    """Generate a PDDL plan under the chosen physical awareness knobs."""
+    problem = layout_to_symbolic(layout)
+    adj = _build_adj(layout)
+    state = initial_state(problem)
+    no_turn = set(layout.no_turn)
+    no_turn_arm = set(layout.no_turn_arm)
+    prefix: list[list[str]] = []
+
+    box_goals = [a for a in layout.goal.atoms if a.kind == "box_at"]
+    robot_goals = [a for a in layout.goal.atoms if a.kind == "robot_at"]
+    goal_wps = {a.waypoint for a in layout.goal.atoms}
+
+    # 1. Clear any doorway blocker if respect_blockers is on and it isn't itself a box_goal
+    goal_box_names = {a.object for a in box_goals}
+    if respect_blockers:
+        for b in layout.state.boxes:
+            if b.blocking and b.name not in goal_box_names:
+                cleared = _clear_blocker(
+                    layout,
+                    adj,
+                    state,
+                    b,
+                    goal_wps,
+                    robot_goals,
+                    no_turn=no_turn,
+                    no_turn_arm=no_turn_arm,
+                    respect_arm_turn=respect_arm_turn,
+                    mode=mode,
+                )
+                if cleared is not None:
+                    acts, state = cleared
+                    prefix.extend(acts)
+
+    # 2. Relocate each goal box (trying box-goal permutations when multiple boxes exist) + robot goals
+    orders = list(itertools.permutations(box_goals)) if (len(box_goals) > 1 and respect_blockers) else [tuple(box_goals)]
+    best_tail: list[list[str]] | None = None
+    for order in orders:
+        tail = _solve_box_sequence(
+            layout,
+            adj,
+            state,
+            list(order),
+            robot_goals,
+            mode=mode,
+            no_turn=no_turn,
+            no_turn_arm=no_turn_arm,
+            respect_arm_turn=respect_arm_turn,
+            respect_blockers=respect_blockers,
+            respect_door_width=respect_door_width,
+        )
+        if tail is not None and (best_tail is None or len(tail) < len(best_tail)):
+            best_tail = tail
+    if best_tail is None:
+        return None
+    plan = prefix + best_tail
 
     val = validate_plan(problem, plan)
     if not val.ok:
@@ -583,14 +690,77 @@ def candidate_plans(layout: Layout) -> list[tuple[str, list[list[str]]]]:
     return out
 
 
+def _group_plan_phases(plan: list[list[str]]) -> list[str]:
+    """Compress consecutive movement actions into concise macro-steps for compact CoT."""
+    phases: list[str] = []
+    i = 0
+    while i < len(plan):
+        act = plan[i]
+        op = act[0]
+        if op == "drive-forward" and len(act) == 4:
+            start, end, h = act[1], act[2], act[3]
+            j = i + 1
+            while j < len(plan) and plan[j][0] == "drive-forward" and len(plan[j]) == 4 and plan[j][3] == h and plan[j][1] == end:
+                end = plan[j][2]
+                j += 1
+            cnt = j - i
+            phases.append(f"drive-forward {start}->{end} ({h}" + (f" x{cnt})" if cnt > 1 else ")"))
+            i = j
+        elif op == "drive-backward" and len(act) == 5:
+            start, end, h, opp = act[1], act[2], act[3], act[4]
+            j = i + 1
+            while (
+                j < len(plan)
+                and plan[j][0] == "drive-backward"
+                and len(plan[j]) == 5
+                and plan[j][3] == h
+                and plan[j][4] == opp
+                and plan[j][1] == end
+            ):
+                end = plan[j][2]
+                j += 1
+            cnt = j - i
+            phases.append(f"drive-backward {start}->{end} (facing={h}, opp={opp}" + (f" x{cnt})" if cnt > 1 else ")"))
+            i = j
+        elif op == "push" and len(act) == 5:
+            obj, start, end, h = act[1], act[2], act[3], act[4]
+            j = i + 1
+            while (
+                j < len(plan)
+                and plan[j][0] == "push"
+                and len(plan[j]) == 5
+                and plan[j][1] == obj
+                and plan[j][4] == h
+                and plan[j][2] == end
+            ):
+                end = plan[j][3]
+                j += 1
+            cnt = j - i
+            phases.append(f"push {obj} {start}->{end} ({h}" + (f" x{cnt})" if cnt > 1 else ")"))
+            i = j
+        elif op == "turn" and len(act) == 4:
+            phases.append(f"turn {act[1]} ({act[2]}->{act[3]})")
+            i += 1
+        elif op == "move-arm" and len(act) == 3:
+            phases.append(f"arm {act[1]}->{act[2]}")
+            i += 1
+        elif op == "grasp" and len(act) == 3:
+            phases.append(f"grasp {act[1]}@{act[2]}")
+            i += 1
+        else:
+            phases.append(" ".join(act))
+            i += 1
+    return phases
+
+
 def plan_to_cot(problem: SymbolicProblem, plan: list[list[str]], *, strategy: str | None = None) -> str:
-    """Render a verified PDDL plan as `<reasoning>...</reasoning>\\n<plan>...</plan>`."""
-    val = validate_plan(problem, plan)
+    """Render a verified PDDL plan as concise `<reasoning>...</reasoning>\\n<plan>...</plan>`."""
+    validate_plan(problem, plan)
     init = initial_state(problem)
     goal_str = ", ".join(f"({' '.join(g)})" for g in problem.goal)
     lines = [
         "<reasoning>",
-        f"1. Goal: {goal_str}. Initial state: {init.summary()}.",
+        f"1. Goal: {goal_str}. Init: {init.summary()}.",
     ]
     if strategy:
         lines.append(f"2. Strategy: {strategy}")
@@ -603,18 +773,18 @@ def plan_to_cot(problem: SymbolicProblem, plan: list[list[str]], *, strategy: st
         nt_note = ", ".join(problem.no_turn) if problem.no_turn else "none"
         lines.append(
             f"2. Strategy: Objects [{', '.join(obj_notes)}]; no-turn=[{nt_note}]. "
-            "Respect physical clearance, stow arm before tight turns, clear doorway blockers, "
+            "Respect clearance, stow arm before tight turns, clear doorway blockers, "
             "and use grasp/pull or push appropriately."
         )
         step_num = 3
 
-    for act, st in val.trace:
-        act_str = " ".join(act)
-        held = f", holding={','.join(sorted(st.holding))}" if st.holding else ""
-        lines.append(f"{step_num}. {act_str} -> robot@{st.robot_at} ({st.facing}, arm={st.arm_at}{held}).")
+    phases = _group_plan_phases(plan)
+    chunk_size = 3
+    for idx in range(0, len(phases), chunk_size):
+        lines.append(f"{step_num}. " + " -> ".join(phases[idx : idx + chunk_size]) + ".")
         step_num += 1
 
-    lines.append(f"{step_num}. Check: all preconditions and goal ({goal_str}) hold.")
+    lines.append(f"{step_num}. Check: preconditions and goal ({goal_str}) hold.")
     lines.append("</reasoning>")
     lines.append("<plan>")
     for act in plan:

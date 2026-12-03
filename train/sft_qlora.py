@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 
 def _load_rows(path: Path) -> list[dict]:
@@ -57,10 +60,11 @@ def main() -> None:
     from datasets import Dataset
     from peft import LoraConfig, prepare_model_for_kbit_training
     from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
-    from trl import SFTConfig, SFTTrainer
+    from trl import DataCollatorForCompletionOnlyLM, SFTConfig, SFTTrainer
 
     if not torch.cuda.is_available():
         raise SystemExit("CUDA GPU is required for train/sft_qlora.py (use train/sft_mlx.py on Apple Silicon).")
+    torch.backends.cuda.matmul.allow_tf32 = True
 
     use_bf16 = torch.cuda.is_bf16_supported()
     compute_dtype = torch.bfloat16 if use_bf16 else torch.float16
@@ -82,6 +86,7 @@ def main() -> None:
         cfg["model"],
         quantization_config=quant_cfg,
         torch_dtype=None if quant_cfg else compute_dtype,
+        attn_implementation="sdpa",
         device_map="auto",
     )
     if quant_cfg is not None:
@@ -99,16 +104,28 @@ def main() -> None:
 
     ds = Dataset.from_list([{"messages": r["messages"]} for r in rows]).shuffle(seed=int(cfg.get("seed", 0)))
 
+    # Mask prompt tokens so SFT focuses capacity on <reasoning> and <plan> instead of memorizing PDDL prompts.
+    collator = None
+    probe_txt = tokenizer.apply_chat_template(
+        [{"role": "user", "content": "u"}, {"role": "assistant", "content": "a"}],
+        tokenize=False,
+    )
+    if "<|im_start|>assistant\n" in probe_txt:
+        collator = DataCollatorForCompletionOnlyLM(
+            response_template="<|im_start|>assistant\n",
+            tokenizer=tokenizer,
+        )
+
     sft_kwargs = dict(
         output_dir=cfg["output_dir"],
         per_device_train_batch_size=int(cfg.get("batch_size", 1)),
         gradient_accumulation_steps=int(cfg.get("grad_accum", 8)),
         learning_rate=float(cfg.get("learning_rate", 2e-4)),
-        max_steps=int(cfg.get("max_steps", 300)),
+        max_steps=int(cfg.get("max_steps", 180)),
         warmup_ratio=float(cfg.get("warmup_ratio", 0.06)),
         lr_scheduler_type="cosine",
         logging_steps=int(cfg.get("logging_steps", 15)),
-        save_steps=int(cfg.get("save_steps", 150)),
+        save_steps=int(cfg.get("save_steps", 90)),
         save_total_limit=2,
         bf16=use_bf16,
         fp16=not use_bf16,
@@ -117,7 +134,7 @@ def main() -> None:
         gradient_checkpointing_kwargs={"use_reentrant": False},
         seed=int(cfg.get("seed", 0)),
         report_to="none",
-        max_length=int(cfg.get("max_length", 2560)),
+        max_length=int(cfg.get("max_length", 4096)),
     )
     try:
         train_args = SFTConfig(**sft_kwargs)
@@ -131,6 +148,7 @@ def main() -> None:
         train_dataset=ds,
         peft_config=peft_cfg,
         processing_class=tokenizer,
+        data_collator=collator,
     )
     trainer.train()
     out = Path(cfg["output_dir"])

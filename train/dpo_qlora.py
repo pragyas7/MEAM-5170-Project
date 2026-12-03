@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 
 def _load_rows(path: Path) -> list[dict]:
@@ -65,6 +68,7 @@ def main() -> None:
 
     if not torch.cuda.is_available():
         raise SystemExit("CUDA GPU is required for train/dpo_qlora.py.")
+    torch.backends.cuda.matmul.allow_tf32 = True
 
     use_bf16 = torch.cuda.is_bf16_supported()
     compute_dtype = torch.bfloat16 if use_bf16 else torch.float16
@@ -86,6 +90,7 @@ def main() -> None:
         cfg["model"],
         quantization_config=quant_cfg,
         torch_dtype=None if quant_cfg else compute_dtype,
+        attn_implementation="sdpa",
         device_map="auto",
     )
     if quant_cfg is not None:
@@ -122,19 +127,21 @@ def main() -> None:
         gradient_accumulation_steps=int(cfg.get("grad_accum", 8)),
         learning_rate=float(cfg.get("learning_rate", 5e-5)),
         beta=float(cfg.get("beta", 0.1)),
-        max_steps=int(cfg.get("max_steps", 150)),
+        max_steps=int(cfg.get("max_steps", 100)),
         warmup_ratio=float(cfg.get("warmup_ratio", 0.08)),
         lr_scheduler_type="cosine",
         logging_steps=int(cfg.get("logging_steps", 10)),
-        save_steps=int(cfg.get("save_steps", 75)),
+        save_steps=int(cfg.get("save_steps", 50)),
         save_total_limit=2,
         bf16=use_bf16,
         fp16=not use_bf16,
         optim="paged_adamw_8bit" if quant_cfg else "adamw_torch",
         gradient_checkpointing=True,
         gradient_checkpointing_kwargs={"use_reentrant": False},
-        max_length=int(cfg.get("max_length", 2560)),
-        max_prompt_length=int(cfg.get("max_prompt_length", 1800)),
+        max_length=int(cfg.get("max_length", 4096)),
+        max_prompt_length=int(cfg.get("max_prompt_length", 3072)),
+        use_logits_to_keep=True,
+        precompute_ref_log_probs=True,
         seed=int(cfg.get("seed", 0)),
         report_to="none",
     )

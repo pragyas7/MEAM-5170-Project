@@ -35,7 +35,7 @@ DOMAIN_NOTES = """Domain notes:
 
 OUTPUT_FORMAT_COT = """Output format (exactly):
 <reasoning>
-numbered steps: goal, initial state, strategy, then the state after each action, then a final check of every precondition and the goal
+brief numbered steps: goal & initial state, strategy, grouped high-level path/manipulation legs (keep reasoning concise), and final goal check
 </reasoning>
 <plan>
 (action-name arg1 arg2 ...)
@@ -52,7 +52,7 @@ one action per line, lowercase, no numbering, no comments, no other text
 
 SYSTEM_PROMPT = (
     "You are a symbolic task planner for a wheeled robot with a simple gripper arm.\n"
-    "You write plans in PDDL for the domain below. Think step by step, tracking the state after every action, then output the final plan.\n\n"
+    "You write plans in PDDL for the domain below. Think concisely in grouped path/manipulation phases, then output the exact PDDL plan.\n\n"
     + DOMAIN_NOTES
     + "{physics}\n"
     + OUTPUT_FORMAT_COT
@@ -93,17 +93,11 @@ FEWSHOT = [
             goal=[["obj-at", "box0", "r1_c"]],
         ),
         """<reasoning>
-1. Goal: box0 at r1_c. Initial: robot-at r1_c, facing east, arm stowed, hand-open, box0 at a0.
-2. a0 is a no-turn waypoint, so the robot must enter facing north and leave by driving backward. It must face north first, and r1_c allows turning.
-3. turn r1_c east north: robot-at r1_c, facing east, r1_c is not no-turn. State: facing north.
-4. drive-forward r1_c a0_m north: facing north, edge r1_c a0_m north. State: robot-at a0_m.
-5. drive-forward a0_m a0 north: edge a0_m a0 north. State: robot-at a0.
-6. move-arm stowed extended-low: arm-at stowed holds. State: arm extended-low.
-7. grasp box0 a0: robot-at a0, box0 at a0, hand-open, arm extended-low. State: holding box0, hand-closed.
-8. drive-backward a0 a0_m north south: facing north, opposite north south, edge a0 a0_m south. State: robot and box0 at a0_m.
-9. drive-backward a0_m r1_c north south: edge a0_m r1_c south. State: robot and box0 at r1_c.
-10. open-hand: hand-closed holds. State: box0 released at r1_c.
-11. Check: obj-at box0 r1_c holds.
+1. Goal: (obj-at box0 r1_c). Init: robot@r1_c facing=east arm=stowed hand=open [box0@a0].
+2. Strategy: a0 is no-turn, so turn north at r1_c, enter a0, grasp box0, and drive-backward (4 args: from to facing opp=south) to r1_c before releasing.
+3. turn r1_c (east->north) -> drive-forward r1_c->a0 (north x2) -> arm stowed->extended-low.
+4. grasp box0@a0 -> drive-backward a0->r1_c (facing=north, opp=south x2) -> open-hand.
+5. Check: preconditions and goal ((obj-at box0 r1_c)) hold.
 </reasoning>
 <plan>
 (turn r1_c east north)
@@ -126,13 +120,10 @@ FEWSHOT = [
             goal=[["obj-at", "box1", "r1_c"]],
         ),
         """<reasoning>
-1. Goal: box1 at r1_c. Initial: robot-at r0_c, facing east, arm stowed, hand-open, box1 at r0_c.
-2. The goal is straight east along r0_c, d0_a, d0_m, d0_b, r1_c and the robot already faces east, so push box1 along that line.
-3. move-arm stowed extended-low: State: arm extended-low.
-4. close-hand: hand-open holds. State: hand-closed.
-5. push box1 r0_c d0_a east: robot-at r0_c, box1 at r0_c, facing east, edge r0_c d0_a east, arm extended-low, hand-closed. State: robot and box1 at d0_a.
-6. push box1 d0_a d0_m east, then push box1 d0_m d0_b east, then push box1 d0_b r1_c east: each edge exists in the facing direction. State: robot and box1 at r1_c.
-7. Check: obj-at box1 r1_c holds.
+1. Goal: (obj-at box1 r1_c). Init: robot@r0_c facing=east arm=stowed hand=open [box1@r0_c].
+2. Strategy: already facing east toward r1_c; extend arm, close hand, and push box1 straight east.
+3. arm stowed->extended-low -> close-hand -> push box1 r0_c->r1_c (east x4).
+4. Check: preconditions and goal ((obj-at box1 r1_c)) hold.
 </reasoning>
 <plan>
 (move-arm stowed extended-low)
@@ -282,13 +273,13 @@ class HuggingFaceClient:
         self,
         model: str,
         adapter_path: str | None = None,
-        max_tokens: int = 1200,
+        max_tokens: int = 2048,
         temperature: float = 0.0,
         load_in_4bit: bool = True,
     ):
         try:
             import torch
-            from transformers import AutoModelForCausalLM, AutoTokenizer
+            from transformers import AutoModelForCausalLM, AutoTokenizer, StoppingCriteria, StoppingCriteriaList
         except ImportError as exc:
             raise LLMError(f"CUDA/HF inference requires .[cuda] extras ({exc})") from exc
         if not torch.cuda.is_available() and not os.environ.get("TGL_ALLOW_CPU_HF"):
@@ -298,9 +289,12 @@ class HuggingFaceClient:
         self.adapter_path = adapter_path
         self.max_tokens = max_tokens
         self.temp = temperature
+        self._StoppingCriteria = StoppingCriteria
+        self._StoppingCriteriaList = StoppingCriteriaList
         self.tokenizer = AutoTokenizer.from_pretrained(adapter_path or model)
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
+        self.tokenizer.padding_side = "left"
 
         kwargs: dict = {"device_map": "auto" if torch.cuda.is_available() else None}
         if load_in_4bit and torch.cuda.is_available():
@@ -330,16 +324,106 @@ class HuggingFaceClient:
         inputs = self.tokenizer(text, return_tensors="pt").to(self.model.device)
         in_tok = int(inputs["input_ids"].shape[-1])
         do_sample = self.temp > 1e-6
-        with torch.no_grad():
+
+        tok = self.tokenizer
+
+        class _StopAfterPlan(self._StoppingCriteria):
+            def __call__(self, input_ids, scores, **kwargs) -> bool:
+                gen_ids = input_ids[0, in_tok:]
+                if gen_ids.numel() < 4:
+                    return False
+                return "</plan>" in tok.decode(gen_ids[-8:], skip_special_tokens=True)
+
+        with torch.inference_mode():
             out = self.model.generate(
                 **inputs,
                 max_new_tokens=self.max_tokens,
                 do_sample=do_sample,
                 temperature=max(self.temp, 1e-3) if do_sample else None,
+                stopping_criteria=self._StoppingCriteriaList([_StopAfterPlan()]),
             )
         new_ids = out[0][in_tok:]
         decoded = self.tokenizer.decode(new_ids, skip_special_tokens=True)
         return decoded, {"input_tokens": in_tok, "output_tokens": int(len(new_ids))}
+
+    def complete_batch(
+        self,
+        system: str,
+        messages_list: list[list[dict]],
+        *,
+        batch_size: int = 4,
+    ) -> list[tuple[str, dict]]:
+        """Batched inference with left-padding, </plan> early stop, and OOM-safe auto-backoff."""
+        import torch
+
+        if not messages_list:
+            return []
+        if len(messages_list) == 1 or batch_size <= 1:
+            return [self.complete(system, m) for m in messages_list]
+
+        results: list[tuple[str, dict]] = []
+        tok = self.tokenizer
+        eos_id = tok.eos_token_id
+        do_sample = self.temp > 1e-6
+
+        i = 0
+        cur_bs = max(1, batch_size)
+        while i < len(messages_list):
+            chunk = messages_list[i : i + cur_bs]
+            if len(chunk) == 1:
+                results.append(self.complete(system, chunk[0]))
+                i += 1
+                continue
+            texts = [
+                tok.apply_chat_template([{"role": "system", "content": system}, *m], tokenize=False, add_generation_prompt=True)
+                for m in chunk
+            ]
+            try:
+                inputs = tok(texts, return_tensors="pt", padding=True).to(self.model.device)
+                prompt_len = int(inputs["input_ids"].shape[-1])
+                attn = inputs["attention_mask"]
+
+                class _StopBatchAfterPlan(self._StoppingCriteria):
+                    def __init__(self, n_seqs: int):
+                        self.done = [False] * n_seqs
+
+                    def __call__(self, input_ids, scores, **kwargs) -> bool:
+                        for b in range(len(self.done)):
+                            if self.done[b]:
+                                continue
+                            gen = input_ids[b, prompt_len:]
+                            if gen.numel() == 0:
+                                continue
+                            if eos_id is not None and int(gen[-1]) == eos_id:
+                                self.done[b] = True
+                            elif gen.numel() >= 4 and "</plan>" in tok.decode(gen[-8:], skip_special_tokens=True):
+                                self.done[b] = True
+                        return all(self.done)
+
+                with torch.inference_mode():
+                    out = self.model.generate(
+                        **inputs,
+                        max_new_tokens=self.max_tokens,
+                        do_sample=do_sample,
+                        temperature=max(self.temp, 1e-3) if do_sample else None,
+                        pad_token_id=tok.pad_token_id,
+                        stopping_criteria=self._StoppingCriteriaList([_StopBatchAfterPlan(len(chunk))]),
+                    )
+                for b in range(len(chunk)):
+                    in_tok = int(attn[b].sum().item())
+                    new_ids = out[b, prompt_len:]
+                    decoded = tok.decode(new_ids, skip_special_tokens=True)
+                    end_idx = decoded.find("</plan>")
+                    if end_idx != -1:
+                        decoded = decoded[: end_idx + len("</plan>")]
+                    results.append((decoded, {"input_tokens": in_tok, "output_tokens": int(len(new_ids))}))
+                i += len(chunk)
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                if cur_bs <= 1:
+                    raise
+                cur_bs = max(1, cur_bs // 2)
+        return results
 
 
 class MLXClient:
@@ -349,7 +433,7 @@ class MLXClient:
         self,
         model: str,
         adapter_path: str | None = None,
-        max_tokens: int = 1024,
+        max_tokens: int = 2048,
         temperature: float = 0.0,
     ):
         try:
@@ -386,7 +470,7 @@ def build_client(
     model: str | None = None,
     adapter: str | None = None,
     base_url: str | None = None,
-    max_tokens: int = 1200,
+    max_tokens: int = 2048,
     temperature: float = 0.0,
 ):
     choice = provider
@@ -454,9 +538,10 @@ def main() -> None:
     ap.add_argument("--model", default=os.environ.get("LLM_MODEL", "mlx-community/Qwen2.5-3B-Instruct-4bit"))
     ap.add_argument("--adapter", default=None)
     ap.add_argument("--base-url", default=None)
-    ap.add_argument("--max-tokens", type=int, default=1200)
+    ap.add_argument("--max-tokens", type=int, default=2048)
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--samples", type=int, default=1)
+    ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--families", default=None)
     ap.add_argument("--no-fewshot", action="store_true")
@@ -488,11 +573,37 @@ def main() -> None:
     done = set()
     if out.exists():
         done = {(r["id"], r["sample"]) for r in map(json.loads, open(out))}
+    pending: list[tuple[dict, int]] = [
+        (sc, k) for sc in scs for k in range(args.samples) if (sc["id"], k) not in done
+    ]
     with open(out, "a") as f:
-        for sc in scs:
-            for k in range(args.samples):
-                if (sc["id"], k) in done:
-                    continue
+        if pending and hasattr(client, "complete_batch") and args.batch_size > 1:
+            bs = args.batch_size
+            for start in range(0, len(pending), bs):
+                chunk = pending[start : start + bs]
+                sys_p = ""
+                msgs_list = []
+                for sc, _ in chunk:
+                    s, m = build_messages(sc, fewshot=not args.no_fewshot, physics_hint=args.physics_hint)
+                    sys_p = s
+                    msgs_list.append(m)
+                outs = client.complete_batch(sys_p, msgs_list, batch_size=bs)
+                for (sc, k), (text, usage) in zip(chunk, outs):
+                    res = {"raw": text, "usage": usage, **parse_response(text)}
+                    rec = {
+                        "id": sc["id"],
+                        "family": sc["family"],
+                        "sample": k,
+                        "round": 0,
+                        "model": args.model,
+                        "timestamp": time.time(),
+                        **res,
+                    }
+                    f.write(json.dumps(rec) + "\n")
+                    f.flush()
+                    print(f"{sc['id']} s{k}: {len(res['plan'])} steps, {len(res['parse_errors'])} parse errors")
+        else:
+            for sc, k in pending:
                 res = generate_plan(client, sc, fewshot=not args.no_fewshot, physics_hint=args.physics_hint)
                 rec = {
                     "id": sc["id"],
