@@ -20,6 +20,7 @@ from env.models import Layout, RobotSpec
 from eval.metrics import summarize
 from eval.plots import plot_failures, plot_planner_bars, plot_shift
 from planner.generate_plans import LLMError, build_client
+from planner.hierarchical import candidate_macro_plans, run_hier_llm, verify_macro_plan
 from planner.repair import run_llm_with_repair
 from planner.symbolic import candidate_plans, naive_plan
 from sim.config import SimConfig, load_robot_config
@@ -65,6 +66,8 @@ def run_one(
     K: int = 3,
     client=None,
     reveal_narrow: bool = False,
+    planner_mode: str = "hierarchical",
+    tuned_fewshot: bool = True,
 ) -> RolloutResult:
     sim_cfg = sim_cfg or SimConfig()
     t0 = time.perf_counter()
@@ -76,19 +79,35 @@ def run_one(
         return res
 
     if planner == "oracle":
-        cands = candidate_plans(layout)
         best: RolloutResult | None = None
+        first_valid: RolloutResult | None = None
         first: RolloutResult | None = None
         total_calls = 0
-        for idx, (_, plan) in enumerate(cands):
-            r = verify_plan_mujoco(layout, plan, sim_cfg)
-            total_calls += r.sim_calls
-            if first is None:
-                first = r
-            if r.success and (best is None or r.total_cost < best.total_cost):
-                best = r
-                best.attempts = idx + 1
-        out = best or first or RolloutResult(
+        if planner_mode == "hierarchical":
+            cands = [(tag, mp) for tag, mp in candidate_macro_plans(layout) if not tag.startswith("naive_noclear")]
+            for idx, (_, mp) in enumerate(cands):
+                r = verify_macro_plan(layout, mp, sim_cfg)
+                total_calls += r.sim_calls
+                if first is None:
+                    first = r
+                if r.pddl_valid and first_valid is None:
+                    first_valid = r
+                if r.success and (best is None or r.total_cost < best.total_cost):
+                    best = r
+                    best.attempts = idx + 1
+        else:
+            cands = candidate_plans(layout)
+            for idx, (_, plan) in enumerate(cands):
+                r = verify_plan_mujoco(layout, plan, sim_cfg)
+                total_calls += r.sim_calls
+                if first is None:
+                    first = r
+                if r.pddl_valid and first_valid is None:
+                    first_valid = r
+                if r.success and (best is None or r.total_cost < best.total_cost):
+                    best = r
+                    best.attempts = idx + 1
+        out = best or first_valid or first or RolloutResult(
             success=False,
             pddl_valid=False,
             failure_reason="pddl_invalid",
@@ -99,6 +118,8 @@ def run_one(
         return out
 
     if planner == "llm":
+        if planner_mode == "hierarchical":
+            return run_hier_llm(client, layout, K=1, fewshot=True, sim_cfg=sim_cfg)
         return run_llm_with_repair(
             client,
             layout,
@@ -110,6 +131,8 @@ def run_one(
         )
 
     if planner == "llm_repair":
+        if planner_mode == "hierarchical":
+            return run_hier_llm(client, layout, K=K, fewshot=True, sim_cfg=sim_cfg)
         return run_llm_with_repair(
             client,
             layout,
@@ -122,6 +145,8 @@ def run_one(
 
     if planner.startswith("tuned"):
         rounds = K if planner.endswith("_repair") else 1
+        if planner_mode == "hierarchical":
+            return run_hier_llm(client, layout, K=rounds, fewshot=tuned_fewshot, sim_cfg=sim_cfg)
         return run_llm_with_repair(
             client,
             layout,
@@ -147,6 +172,10 @@ def _run_split(
     n = len(layouts)
     planners = list(spec.get("planners", ["naive", "oracle"]))
     K = int(spec.get("K", 3))
+    planner_mode = str(spec.get("planner_mode", "hierarchical"))
+    tuned_fewshot = bool(spec.get("tuned_fewshot", planner_mode == "hierarchical"))
+    max_tokens = int(spec.get("max_tokens", 512 if planner_mode == "hierarchical" else 1200))
+    temperature = float(spec.get("temperature", 0.0))
     out_dir = Path(spec.get("output_dir", f"results/{tag}"))
     out_dir.mkdir(parents=True, exist_ok=True)
     sim_cfg = SimConfig()
@@ -160,6 +189,8 @@ def _run_split(
                 spec.get("llm_provider", "auto"),
                 model=spec.get("model"),
                 base_url=spec.get("base_url"),
+                max_tokens=max_tokens,
+                temperature=temperature,
             )
             any_llm = True
         except LLMError as exc:
@@ -193,8 +224,10 @@ def _run_split(
                     try:
                         active_adapter_client = build_client(
                             spec.get("tuned_provider", "hf"),
-                            model=spec.get("model"),
+                            model=spec.get("tuned_model") or spec.get("model"),
                             adapter=adapter,
+                            max_tokens=max_tokens,
+                            temperature=temperature,
                         )
                         active_adapter_path = adapter
                         any_llm = True
@@ -205,7 +238,7 @@ def _run_split(
 
             records: list[dict] = []
             for idx, lay in enumerate(layouts):
-                res = run_one(lay, name, sim_cfg, K=K, client=client)
+                res = run_one(lay, name, sim_cfg, K=K, client=client, planner_mode=planner_mode, tuned_fewshot=tuned_fewshot)
                 row = res.to_dict()
                 row["index"] = idx
                 row["id"] = lay.id
@@ -228,6 +261,8 @@ def _run_split(
         "name": spec.get("name", tag),
         "split": split,
         "n": n,
+        "planner_mode": planner_mode,
+        "model": spec.get("model"),
         "config_name": config_name,
         "robot": robot.model_dump(),
         "llm_configured": any_llm,

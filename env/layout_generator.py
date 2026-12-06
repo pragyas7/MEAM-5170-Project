@@ -228,17 +228,22 @@ def _walls(rooms, cell_of, cells, doors, alcoves):
 
 def _axis_spot(rng, room, taken, min_sep=0.75):
     cx, cy = room.center
-    cands = []
-    for ax in ("h", "v"):
-        half = room.w / 2 if ax == "h" else room.h / 2
-        for off in (0.85, 1.0, 1.15, 1.3):
-            if off > half - 0.85:
-                continue
-            for sgn in (1, -1):
-                p = (cx + sgn * off, cy) if ax == "h" else (cx, cy + sgn * off)
-                if all(math.hypot(p[0] - q[0], p[1] - q[1]) >= min_sep for q in taken):
-                    cands.append(p)
-    return rng.choice(cands) if cands else None
+    # Prefer spots with >= 1.15 m wall clearance so heavy-box push alignment fits behind them,
+    # falling back to >= 0.88 m wall clearance for smaller rooms.
+    for wall_clear in (1.15, 0.88):
+        cands = []
+        for ax in ("h", "v"):
+            half = room.w / 2 if ax == "h" else room.h / 2
+            for off in (0.85, 0.95, 1.05, 1.15, 1.25):
+                if off > half - wall_clear:
+                    continue
+                for sgn in (1, -1):
+                    p = (cx + sgn * off, cy) if ax == "h" else (cx, cy + sgn * off)
+                    if all(math.hypot(p[0] - q[0], p[1] - q[1]) >= min_sep for q in taken):
+                        cands.append(p)
+        if cands:
+            return rng.choice(cands)
+    return None
 
 
 def _build_geometry(rng, cfg, seed, idx, family, split="custom") -> Layout:
@@ -380,6 +385,8 @@ def derive_graph(layout: Layout, grid: OccupancyGrid | None = None):
     for w in layout.waypoints:
         lines.setdefault(("v", round(w.x, 3)), []).append((w.y, w))
         lines.setdefault(("h", round(w.y, 3)), []).append((w.x, w))
+    door_widths = {d.name: d.width for d in layout.doorways}
+    alc_widths = {a.name: a.width for a in layout.alcoves}
     edges = []
     for (kind, _), pts in lines.items():
         pts.sort(key=lambda t: t[0])
@@ -389,13 +396,20 @@ def derive_graph(layout: Layout, grid: OccupancyGrid | None = None):
                 heading = "north" if kind == "v" else "east"
                 if grid.sweep_collides((p.x, p.y), (q.x, q.y), HEADING_ANGLE[heading], rb.length, rb.width, rb.margin):
                     break                                         # blocked: farther pairs are blocked too
+                mw = grid.min_width_along((p.x, p.y), (q.x, q.y), heading)
+                # Clamp grid-rasterized width to exact analytical doorway / alcove width
+                for wp_end in (p, q):
+                    if wp_end.kind == "door-mid" and wp_end.feature in door_widths:
+                        mw = min(mw, door_widths[wp_end.feature])
+                    elif wp_end.kind == "alcove" and wp_end.feature in alc_widths:
+                        mw = min(mw, alc_widths[wp_end.feature])
                 edges.append(
                     WpEdge(
                         a=p.name,
                         b=q.name,
                         heading=heading,
                         length=round(math.hypot(q.x - p.x, q.y - p.y), 3),
-                        min_width=round(grid.min_width_along((p.x, p.y), (q.x, q.y), heading), 2),
+                        min_width=round(mw, 2),
                     )
                 )
     no_turn = [w.name for w in layout.waypoints if not grid.can_turn(w.x, w.y, rb.length, rb.width, rb.margin)]
@@ -415,31 +429,78 @@ def with_robot(layout: Layout, robot: RobotSpec) -> Layout:
     return out
 
 
-def _bfs(adj, s):
+def _bfs(adj, s, banned: set[str] | None = None):
+    banned = banned or set()
+    if s in banned:
+        return {}
     d, q = {s: 0}, deque([s])
     while q:
         u = q.popleft()
         for v in adj[u]:
-            if v not in d:
+            if v not in d and v not in banned:
                 d[v] = d[u] + 1
                 q.append(v)
     return d
 
 
+def _max_bottleneck_width(layout: Layout, src: str, dst: str) -> float:
+    """Widest-path bottleneck `min_width` between `src` and `dst` in the waypoint graph."""
+    import heapq
+
+    adj_w: dict[str, list[tuple[str, float]]] = {w.name: [] for w in layout.waypoints}
+    for e in layout.edges:
+        adj_w[e.a].append((e.b, e.min_width))
+        adj_w[e.b].append((e.a, e.min_width))
+    best: dict[str, float] = {src: float("inf")}
+    pq: list[tuple[float, str]] = [(-float("inf"), src)]
+    while pq:
+        neg_w, u = heapq.heappop(pq)
+        w = -neg_w
+        if u == dst:
+            return w
+        if w < best.get(u, 0.0) - 1e-9:
+            continue
+        for v, ew in adj_w[u]:
+            nw = min(w, ew)
+            if nw > best.get(v, 0.0) + 1e-9:
+                best[v] = nw
+                heapq.heappush(pq, (-nw, v))
+    return 0.55
+
+
 # ============================================================ tasks
-def _make_box(rng, name, wp, across=None, door_axis=None, along=None, max_size=0.54):
-    lo, hi = 0.30, max(0.34, min(0.54, max_size))
+def _make_box(
+    rng,
+    name,
+    wp,
+    across=None,
+    door_axis=None,
+    along=None,
+    max_size=0.54,
+    max_mass=6.8,
+):
+    lo, hi = 0.30, max(0.32, min(0.54, max_size))
     sx, sy = round(rng.uniform(lo, hi), 2), round(rng.uniform(lo, hi), 2)
     if across is not None:                                   # wedged box: blocks doorway cleanly
         sx, sy = (along, across) if door_axis == "x" else (across, along)
+    mass = round(rng.uniform(0.8, max(1.2, max_mass)), 1)
+    if mass >= 3.5:
+        # Heavy crates are sturdy & non-slippery so pusher-class robots (Config B) can push them
+        # while lifter-class robots (Config A) must grasp them when mu*m*g > 30 N.
+        max_mu = min(0.72, max(0.40, 45.0 / (mass * 9.81)))
+        mu = round(rng.uniform(0.38, max_mu), 2)
+        fragile = False
+    else:
+        mu = round(rng.uniform(0.22, 0.72), 2)
+        fragile = rng.random() < 0.28
     return BoxState(
         name=name,
         pose=Pose(x=wp.x, y=wp.y, theta=0.0),
         sx=sx,
         sy=sy,
-        mass=round(rng.uniform(0.8, 6.8), 1),
-        mu=round(rng.uniform(0.22, 0.72), 2),
-        fragile=rng.random() < 0.22,
+        mass=mass,
+        mu=mu,
+        fragile=fragile,
     )
 
 
@@ -469,28 +530,98 @@ def _assign_task(rng, layout, family):
     def max_box_at(wp_name: str) -> float:
         w = layout.waypoint(wp_name)
         if w.kind == "alcove" and w.feature in alc_widths:
-            return max(0.34, alc_widths[w.feature] - 0.18)
-        return 0.56
+            return max(0.32, alc_widths[w.feature] - 0.16)
+        return 0.54
+
+    def box_size_cap(src: str, dst: str) -> float:
+        bn = _max_bottleneck_width(layout, src, dst)
+        return max(0.32, min(max_box_at(src), max_box_at(dst), bn - 0.12))
+
+    def box_mass_cap(src: str, dst: str) -> float:
+        # Dead-end alcoves require pulling out (grasp), so keep mass liftable by both Config A and B.
+        # Also if src is a spot very close to a wall (< 1.15 m clearance), keep mass liftable
+        # because a longer-arm pusher (Config B) cannot fit behind the box against the wall.
+        if kind[src] == "alcove" or kind[dst] == "alcove":
+            return 3.4
+        w_src = layout.waypoint(src)
+        if w_src.room:
+            rm = layout.room(w_src.room)
+            wall_dist = min(
+                w_src.x - rm.x,
+                (rm.x + rm.w) - w_src.x,
+                w_src.y - rm.y,
+                (rm.y + rm.h) - w_src.y,
+            )
+            if wall_dist < 1.15:
+                return 3.4
+        return 6.8
 
     if family in ("relocate", "relocate_return"):
         src = rng.choice(obj_pool)
-        dst = far_dest(src, {src}, 3)
-        boxes.append(_make_box(rng, "box0", layout.waypoint(src), max_size=min(max_box_at(src), max_box_at(dst))))
+        if family == "relocate_return":
+            # Avoid trapping the robot behind the dropped box on a cut-vertex between src and robot_wp
+            safe_dests = [
+                d
+                for d in dest_pool
+                if d != src
+                and dist[src].get(d, -1) >= 3
+                and (d == robot_wp or len(adj[d]) <= 1 or robot_wp in _bfs(adj, src, banned={d}))
+            ]
+            if not safe_dests:
+                raise Retry
+            dst = rng.choice(safe_dests)
+        else:
+            dst = far_dest(src, {src}, 3)
+        boxes.append(
+            _make_box(
+                rng,
+                "box0",
+                layout.waypoint(src),
+                max_size=box_size_cap(src, dst),
+                max_mass=box_mass_cap(src, dst),
+            )
+        )
         goal.append(GoalAtom(kind="box_at", waypoint=dst, object="box0"))
         if family == "relocate_return":
             goal.append(GoalAtom(kind="robot_at", waypoint=robot_wp))
     elif family == "multi_relocate":
-        used = set()
+        # Prefer leaf/non-bridge waypoints so placing box0 does not permanently trap box1
+        leaf_or_open = [n for n in obj_pool if len(adj[n]) <= 1]
+        used: set[str] = set()
+        pairs: list[tuple[str, str]] = []
         for i in range(2):
-            free = [n for n in obj_pool if n not in used]
-            if not free:
+            pool = [n for n in leaf_or_open if n not in used] or [n for n in obj_pool if n not in used]
+            if not pool:
                 raise Retry
-            src = rng.choice(free)
+            src = rng.choice(pool)
             used.add(src)
-            dst = far_dest(src, used | {g.waypoint for g in goal}, 2)
+            safe_d = [
+                d
+                for d in dest_pool
+                if d not in used
+                and d not in {g.waypoint for g in goal}
+                and dist[src].get(d, -1) >= 2
+                and len(adj[d]) <= 1
+            ]
+            dst = rng.choice(safe_d) if safe_d else far_dest(src, used | {g.waypoint for g in goal}, 2)
             used.add(dst)
-            boxes.append(_make_box(rng, f"box{i}", layout.waypoint(src), max_size=min(max_box_at(src), max_box_at(dst))))
+            pairs.append((src, dst))
+            boxes.append(
+                _make_box(
+                    rng,
+                    f"box{i}",
+                    layout.waypoint(src),
+                    max_size=box_size_cap(src, dst),
+                    max_mass=box_mass_cap(src, dst),
+                )
+            )
             goal.append(GoalAtom(kind="box_at", waypoint=dst, object=f"box{i}"))
+        # Reject topological deadlocks where neither ordering (0->1 nor 1->0) is connected
+        (s0, d0), (s1, d1) = pairs
+        ok_01 = (s0 in _bfs(adj, robot_wp, banned={s1})) and (d0 in _bfs(adj, s0, banned={s1})) and (s1 in _bfs(adj, d0, banned={d0}) or any(s1 in _bfs(adj, nb, banned={d0}) for nb in adj[d0])) and (d1 in _bfs(adj, s1, banned={d0}))
+        ok_10 = (s1 in _bfs(adj, robot_wp, banned={s0})) and (d1 in _bfs(adj, s1, banned={s0})) and (s0 in _bfs(adj, d1, banned={d1}) or any(s0 in _bfs(adj, nb, banned={d1}) for nb in adj[d1])) and (d0 in _bfs(adj, s0, banned={d1}))
+        if not (ok_01 or ok_10):
+            raise Retry
     elif family == "no_turn":
         tight = [n for n in pick("alcove") if n in nt]
         if not tight:
@@ -501,7 +632,15 @@ def _assign_task(rng, layout, family):
             raise Retry
         other = rng.choice(others)
         src, dst = (alc, other) if rng.random() < 0.5 else (other, alc)     # fetch out of / deposit into
-        boxes.append(_make_box(rng, "box0", layout.waypoint(src), max_size=min(max_box_at(src), max_box_at(dst))))
+        boxes.append(
+            _make_box(
+                rng,
+                "box0",
+                layout.waypoint(src),
+                max_size=box_size_cap(src, dst),
+                max_mass=box_mass_cap(src, dst),
+            )
+        )
         goal.append(GoalAtom(kind="box_at", waypoint=dst, object="box0"))
     elif family == "blocked_door":
         door = rng.choice(layout.doorways)

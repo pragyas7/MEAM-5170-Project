@@ -1,7 +1,9 @@
 {
-  "name": "E2",
+  "name": "E2-CUDA",
   "split": "test_ood",
-  "n": 40,
+  "n": 64,
+  "planner_mode": "hierarchical",
+  "tuned_fewshot": true,
   "planners": [
     "naive",
     "oracle",
@@ -9,16 +11,18 @@
     "llm_repair",
     "tuned_A",
     "tuned_A_repair",
-    "tuned_dpo"
+    "tuned_dpo",
+    "tuned_dpo_repair"
   ],
   "llm_provider": "hf",
   "tuned_provider": "hf",
   "model": "Qwen/Qwen2.5-3B-Instruct",
+  "max_tokens": 260,
   "adapters": {
     "tuned_A": "runs/sft_3060_A",
     "tuned_dpo": "runs/dpo_3060_A"
   },
   "robot_config": "configs/robot_default.json",
-  "output_dir": "results/e2",
+  "output_dir": "results/e2_cuda",
   "K": 3
 }

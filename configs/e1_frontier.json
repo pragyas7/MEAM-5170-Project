@@ -1,0 +1,17 @@
+{
+  "name": "E1-Frontier",
+  "split": "test_id",
+  "n": 32,
+  "planner_mode": "hierarchical",
+  "planners": [
+    "naive",
+    "oracle",
+    "llm",
+    "llm_repair"
+  ],
+  "llm_provider": "auto",
+  "max_tokens": 600,
+  "robot_config": "configs/robot_default.json",
+  "output_dir": "results/e1_frontier",
+  "K": 3
+}

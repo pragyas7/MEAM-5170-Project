@@ -16,6 +16,8 @@ import json
 import os
 import re
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from env.pddl import SymEdge, SymObject, SymWaypoint, SymbolicProblem
@@ -197,7 +199,14 @@ _ACTION = re.compile(r"^\(\s*([a-z0-9_-]+)((?:\s+[a-z0-9_-]+)*)\s*\)$")
 
 def parse_response(text: str) -> dict:
     reasoning = re.findall(r"<reasoning>(.*?)</reasoning>", text, re.S | re.I)
-    blocks = re.findall(r"<plan>(.*?)</plan>", text, re.S | re.I)
+    blocks = re.findall(r"<plan>((?:(?!</?plan>).)*)</plan>", text, re.S | re.I)
+    if not blocks:
+        low = text.lower()
+        idx = low.rfind("<plan>")
+        if idx != -1:
+            tail = text[idx + len("<plan>") :]
+            end_idx = tail.lower().find("</plan>")
+            blocks = [tail[:end_idx] if end_idx != -1 else tail]
     plan: list[list[str]] = []
     errors: list[str] = []
     if not blocks:
@@ -207,8 +216,10 @@ def parse_response(text: str) -> dict:
             "parse_errors": ["no <plan> block"],
         }
     for raw in blocks[-1].splitlines():
-        line = re.sub(r"^\s*\d+[.)]\s*", "", raw.split(";")[0]).strip().strip("`").lower()
-        if not line:
+        if raw.strip().startswith("```"):
+            continue
+        line = re.sub(r"^\s*(?:\d+[.)]|[-*])\s*", "", raw.split(";")[0]).strip().strip("`").lower()
+        if not line or line in ("<plan>", "</plan>", "<reasoning>", "</reasoning>"):
             continue
         m = _ACTION.match(line)
         if not m:
@@ -232,51 +243,156 @@ class LLMError(RuntimeError):
     pass
 
 
+def _post_json(url: str, payload: dict, headers: dict[str, str], timeout: int = 120) -> dict:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", **headers},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")[:500]
+        raise LLMError(f"HTTP {exc.code} from {url}: {body}") from exc
+    except urllib.error.URLError as exc:
+        raise LLMError(f"Network error calling {url}: {exc}") from exc
+
+
 class AnthropicClient:
+    """Anthropic Messages API client (uses SDK if installed, else zero-dep HTTPS)."""
+
     def __init__(self, model: str, max_tokens: int = 2048, temperature: float | None = 0.0):
+        api_key = os.environ.get("ANTHROPIC_API_KEY")
+        if not api_key:
+            raise LLMError("ANTHROPIC_API_KEY is not set")
+        self.api_key = api_key
+        self.model, self.max_tokens, self.temp = model, max_tokens, temperature
+        self.c = None
         try:
             import anthropic
-        except ImportError as exc:
-            raise LLMError("pip install anthropic required for AnthropicClient") from exc
-        if not os.environ.get("ANTHROPIC_API_KEY"):
-            raise LLMError("ANTHROPIC_API_KEY is not set")
-        self.c, self.model, self.max_tokens, self.temp = anthropic.Anthropic(), model, max_tokens, temperature
 
-    def complete(self, system: str, messages: list[dict]) -> tuple[str, dict]:
-        kw = {} if self.temp is None else {"temperature": self.temp}
-        r = self.c.messages.create(model=self.model, max_tokens=self.max_tokens, system=system, messages=messages, **kw)
-        text = "".join(b.text for b in r.content if b.type == "text")
-        return text, {"input_tokens": r.usage.input_tokens, "output_tokens": r.usage.output_tokens}
+            self.c = anthropic.Anthropic(api_key=api_key)
+        except ImportError:
+            self.c = None
+
+    def complete(self, system: str, messages: list[dict], *, temperature: float | None = None) -> tuple[str, dict]:
+        temp = self.temp if temperature is None else temperature
+        if self.c is not None:
+            kw = {} if temp is None else {"temperature": temp}
+            r = self.c.messages.create(model=self.model, max_tokens=self.max_tokens, system=system, messages=messages, **kw)
+            text = "".join(b.text for b in r.content if b.type == "text")
+            return text, {"input_tokens": r.usage.input_tokens, "output_tokens": r.usage.output_tokens}
+
+        payload: dict = {
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "system": system,
+            "messages": messages,
+        }
+        if temp is not None:
+            payload["temperature"] = temp
+        data = _post_json(
+            "https://api.anthropic.com/v1/messages",
+            payload,
+            {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"},
+        )
+        text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
+        u = data.get("usage") or {}
+        return text, {"input_tokens": u.get("input_tokens", 0), "output_tokens": u.get("output_tokens", 0)}
 
 
 class OpenAICompatClient:
-    """OpenAI-compatible endpoint (OpenAI, vLLM serving a fine-tuned LoRA, Ollama, etc.)."""
+    """OpenAI-compatible endpoint (OpenAI, OpenRouter, Gemini OpenAI-compat, vLLM, Ollama).
 
-    def __init__(self, model: str, max_tokens: int = 2048, temperature: float = 0.0, base_url: str | None = None):
+    Uses the `openai` SDK if installed, otherwise falls back to stdlib HTTPS so frontier
+    APIs work out-of-the-box with zero extra installs.
+    """
+
+    def __init__(
+        self,
+        model: str,
+        max_tokens: int = 2048,
+        temperature: float = 0.0,
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ):
+        key = api_key or os.environ.get("OPENAI_API_KEY")
+        if not base_url and not key:
+            raise LLMError("OPENAI_API_KEY is not set")
+        self.api_key = key or "none"
+        self.base_url = (base_url or "https://api.openai.com/v1").rstrip("/")
+        self.model, self.max_tokens, self.temp = model, max_tokens, temperature
+        self.c = None
         try:
             from openai import OpenAI
-        except ImportError as exc:
-            raise LLMError("pip install openai required for OpenAICompatClient") from exc
-        api_key = os.environ.get("OPENAI_API_KEY")
-        if not base_url and not api_key:
-            raise LLMError("OPENAI_API_KEY is not set")
-        self.c = OpenAI(base_url=base_url, api_key=api_key or "none")
-        self.model, self.max_tokens, self.temp = model, max_tokens, temperature
 
-    def complete(self, system: str, messages: list[dict]) -> tuple[str, dict]:
-        r = self.c.chat.completions.create(
-            model=self.model,
-            max_tokens=self.max_tokens,
-            temperature=self.temp or 0.0,
-            messages=[{"role": "system", "content": system}, *messages],
+            self.c = OpenAI(base_url=base_url, api_key=self.api_key)
+        except ImportError:
+            self.c = None
+
+    @staticmethod
+    def _is_reasoning_model(model: str) -> bool:
+        m = model.lower().split("/")[-1]
+        return m.startswith(("o1", "o3", "o4", "gpt-5"))
+
+    def complete(self, system: str, messages: list[dict], *, temperature: float | None = None) -> tuple[str, dict]:
+        temp = self.temp if temperature is None else temperature
+        full_msgs = [{"role": "system", "content": system}, *messages]
+        reasoning = self._is_reasoning_model(self.model)
+
+        if self.c is not None:
+            kw: dict = {"model": self.model, "messages": full_msgs}
+            if reasoning:
+                kw["max_completion_tokens"] = self.max_tokens
+            else:
+                kw["max_tokens"] = self.max_tokens
+                kw["temperature"] = float(temp or 0.0)
+            r = self.c.chat.completions.create(**kw)
+            u = r.usage
+            usage = {"input_tokens": u.prompt_tokens if u else 0, "output_tokens": u.completion_tokens if u else 0}
+            return r.choices[0].message.content or "", usage
+
+        payload: dict = {"model": self.model, "messages": full_msgs}
+        if reasoning:
+            payload["max_completion_tokens"] = self.max_tokens
+        else:
+            payload["max_tokens"] = self.max_tokens
+            payload["temperature"] = float(temp or 0.0)
+        data = _post_json(
+            f"{self.base_url}/chat/completions",
+            payload,
+            {"Authorization": f"Bearer {self.api_key}"},
         )
-        u = r.usage
-        usage = {"input_tokens": u.prompt_tokens if u else 0, "output_tokens": u.completion_tokens if u else 0}
-        return r.choices[0].message.content or "", usage
+        u = data.get("usage") or {}
+        usage = {"input_tokens": u.get("prompt_tokens", 0), "output_tokens": u.get("completion_tokens", 0)}
+        choices = data.get("choices") or []
+        content = (choices[0].get("message") or {}).get("content", "") if choices else ""
+        return content or "", usage
+
+
+class GeminiClient:
+    """Google Gemini API client via Gemini REST / OpenAI-compatible endpoint (zero extra installs)."""
+
+    def __init__(self, model: str = "gemini-2.5-flash", max_tokens: int = 2048, temperature: float = 0.0):
+        api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        if not api_key:
+            raise LLMError("GEMINI_API_KEY (or GOOGLE_API_KEY) is not set")
+        self._inner = OpenAICompatClient(
+            model=model,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+            api_key=api_key,
+        )
+
+    def complete(self, system: str, messages: list[dict], *, temperature: float | None = None) -> tuple[str, dict]:
+        return self._inner.complete(system, messages, temperature=temperature)
 
 
 class HuggingFaceClient:
-    """Local CUDA 4-bit QLoRA / bf16 transformers client (fits RTX 3060 12 GB)."""
+    """Local CUDA 4-bit QLoRA / bf16 transformers client (auto-adapts to RTX 3060 12 GB through A100)."""
 
     def __init__(
         self,
@@ -284,7 +400,7 @@ class HuggingFaceClient:
         adapter_path: str | None = None,
         max_tokens: int = 1200,
         temperature: float = 0.0,
-        load_in_4bit: bool = True,
+        load_in_4bit: bool | str = "auto",
     ):
         try:
             import torch
@@ -298,12 +414,21 @@ class HuggingFaceClient:
         self.adapter_path = adapter_path
         self.max_tokens = max_tokens
         self.temp = temperature
-        self.tokenizer = AutoTokenizer.from_pretrained(adapter_path or model)
+        tok_src = adapter_path if (adapter_path and (Path(adapter_path) / "tokenizer_config.json").exists()) else model
+        self.tokenizer = AutoTokenizer.from_pretrained(tok_src)
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
+        use_4bit = load_in_4bit
+        if isinstance(load_in_4bit, str) and load_in_4bit.lower() == "auto":
+            if torch.cuda.is_available():
+                vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+                use_4bit = vram_gb < 20.0
+            else:
+                use_4bit = False
+
         kwargs: dict = {"device_map": "auto" if torch.cuda.is_available() else None}
-        if load_in_4bit and torch.cuda.is_available():
+        if use_4bit and torch.cuda.is_available():
             from transformers import BitsAndBytesConfig
 
             kwargs["quantization_config"] = BitsAndBytesConfig(
@@ -313,7 +438,7 @@ class HuggingFaceClient:
                 bnb_4bit_compute_dtype=torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16,
             )
         else:
-            kwargs["torch_dtype"] = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+            kwargs["torch_dtype"] = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else (torch.float16 if torch.cuda.is_available() else torch.float32)
 
         self.model = AutoModelForCausalLM.from_pretrained(model, **kwargs)
         if adapter_path:
@@ -322,21 +447,30 @@ class HuggingFaceClient:
             self.model = PeftModel.from_pretrained(self.model, adapter_path)
         self.model.eval()
 
-    def complete(self, system: str, messages: list[dict]) -> tuple[str, dict]:
+    def complete(self, system: str, messages: list[dict], *, temperature: float | None = None) -> tuple[str, dict]:
         import torch
 
+        temp = self.temp if temperature is None else temperature
         full = [{"role": "system", "content": system}, *messages]
         text = self.tokenizer.apply_chat_template(full, tokenize=False, add_generation_prompt=True)
-        inputs = self.tokenizer(text, return_tensors="pt").to(self.model.device)
+        dev = next(self.model.parameters()).device
+        inputs = self.tokenizer(text, return_tensors="pt").to(dev)
         in_tok = int(inputs["input_ids"].shape[-1])
-        do_sample = self.temp > 1e-6
+        do_sample = temp > 1e-6
+        gen_kw: dict = {
+            "max_new_tokens": self.max_tokens,
+            "do_sample": do_sample,
+            "pad_token_id": self.tokenizer.eos_token_id,
+        }
+        if do_sample:
+            gen_kw["temperature"] = max(float(temp), 1e-3)
+        else:
+            # Clear Qwen2.5 default sampling fields in generation_config to avoid greedy warnings/errors
+            gen_kw["temperature"] = None
+            gen_kw["top_p"] = None
+            gen_kw["top_k"] = None
         with torch.no_grad():
-            out = self.model.generate(
-                **inputs,
-                max_new_tokens=self.max_tokens,
-                do_sample=do_sample,
-                temperature=max(self.temp, 1e-3) if do_sample else None,
-            )
+            out = self.model.generate(**inputs, **gen_kw)
         new_ids = out[0][in_tok:]
         decoded = self.tokenizer.decode(new_ids, skip_special_tokens=True)
         return decoded, {"input_tokens": in_tok, "output_tokens": int(len(new_ids))}
@@ -362,13 +496,14 @@ class MLXClient:
         self.temp = temperature
         self.model, self.tokenizer = load(model, adapter_path=adapter_path)
 
-    def complete(self, system: str, messages: list[dict]) -> tuple[str, dict]:
+    def complete(self, system: str, messages: list[dict], *, temperature: float | None = None) -> tuple[str, dict]:
         from mlx_lm import generate
         from mlx_lm.sample_utils import make_sampler
 
+        temp = self.temp if temperature is None else temperature
         full = [{"role": "system", "content": system}, *messages]
         text = self.tokenizer.apply_chat_template(full, tokenize=False, add_generation_prompt=True)
-        sampler = make_sampler(temp=max(0.0, float(self.temp)))
+        sampler = make_sampler(temp=max(0.0, float(temp)))
         out = generate(
             self.model,
             self.tokenizer,
@@ -395,17 +530,37 @@ def build_client(
             choice = "anthropic"
         elif os.environ.get("OPENAI_API_KEY") or base_url:
             choice = "openai"
+        elif os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
+            choice = "gemini"
+        elif os.environ.get("OPENROUTER_API_KEY"):
+            choice = "openrouter"
         elif model and "mlx-community" in model:
             choice = "mlx"
         elif model:
             choice = "hf"
         else:
-            raise LLMError("No LLM configured. Specify provider=mlx|hf|anthropic|openai or export API key.")
+            raise LLMError(
+                "No LLM configured. Export ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY "
+                "or specify provider=mlx|hf with a model name."
+            )
 
     if choice == "anthropic":
         return AnthropicClient(model or os.environ.get("LLM_MODEL", "claude-sonnet-4-20250514"), max_tokens, temperature)
     if choice == "openai":
-        return OpenAICompatClient(model or os.environ.get("OPENAI_MODEL", "gpt-4o-mini"), max_tokens, temperature, base_url)
+        return OpenAICompatClient(model or os.environ.get("OPENAI_MODEL", "gpt-4o"), max_tokens, temperature, base_url)
+    if choice == "gemini":
+        return GeminiClient(model or os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"), max_tokens, temperature)
+    if choice == "openrouter":
+        key = os.environ.get("OPENROUTER_API_KEY")
+        if not key:
+            raise LLMError("OPENROUTER_API_KEY is not set")
+        return OpenAICompatClient(
+            model or os.environ.get("OPENROUTER_MODEL", "anthropic/claude-sonnet-4"),
+            max_tokens,
+            temperature,
+            base_url=base_url or "https://openrouter.ai/api/v1",
+            api_key=key,
+        )
     if choice == "hf":
         if not model:
             raise LLMError("HuggingFaceClient requires a model name")
@@ -450,7 +605,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--scenarios", default="data/out/test_id.jsonl")
     ap.add_argument("--out", default="results/baseline.jsonl")
-    ap.add_argument("--provider", choices=["anthropic", "openai", "hf", "mlx"], default="mlx")
+    ap.add_argument("--provider", choices=["auto", "anthropic", "openai", "gemini", "openrouter", "hf", "mlx"], default="mlx")
     ap.add_argument("--model", default=os.environ.get("LLM_MODEL", "mlx-community/Qwen2.5-3B-Instruct-4bit"))
     ap.add_argument("--adapter", default=None)
     ap.add_argument("--base-url", default=None)

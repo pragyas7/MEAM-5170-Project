@@ -20,6 +20,12 @@ def main() -> None:
     ap.add_argument("config", help="Path to experiment JSON (e.g. configs/e1_id.json)")
     ap.add_argument("--n", type=int, default=None, help="Override layout count")
     ap.add_argument("--planners", default=None, help="Comma-separated planner override")
+    ap.add_argument("--provider", default=None, help="Override LLM provider (anthropic|openai|gemini|openrouter|mlx|hf)")
+    ap.add_argument("--model", default=None, help="Override LLM model ID")
+    ap.add_argument("--base-url", default=None, help="Override OpenAI-compatible base URL")
+    ap.add_argument("--mode", choices=["hierarchical", "flat"], default=None, help="Override planner_mode")
+    ap.add_argument("--K", type=int, default=None, help="Override max repair rounds")
+    ap.add_argument("--max-tokens", type=int, default=None, help="Override max completion tokens")
     ap.add_argument("--output-dir", default=None, help="Override output directory")
     ap.add_argument("--compare", default=None, help="Path to E1 metrics.json to emit Q1 id_ood.png")
     args = ap.parse_args()
@@ -29,6 +35,18 @@ def main() -> None:
         spec["n"] = args.n
     if args.planners:
         spec["planners"] = [p.strip() for p in args.planners.split(",") if p.strip()]
+    if args.provider:
+        spec["llm_provider"] = args.provider
+    if args.model:
+        spec["model"] = args.model
+    if args.base_url:
+        spec["base_url"] = args.base_url
+    if args.mode:
+        spec["planner_mode"] = args.mode
+    if args.K is not None:
+        spec["K"] = args.K
+    if args.max_tokens is not None:
+        spec["max_tokens"] = args.max_tokens
     if args.output_dir:
         spec["output_dir"] = args.output_dir
 

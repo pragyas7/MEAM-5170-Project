@@ -215,8 +215,11 @@ def _transport_box_grasp(
                     best_total = (total_cost, full, end)
                 break
 
-            # Turn while holding: forbidden at no_turn AND (if respect_arm_turn) no_turn_arm!
-            can_turn_here = wp not in no_turn and (not respect_arm_turn or wp not in no_turn_arm)
+            # Turn while holding: forbidden at no_turn AND (if respect_arm_turn) no_turn_arm or wall-adjacent
+            # approach/mouth waypoints where the cantilevered held box would swing into the wall!
+            can_turn_here = wp not in no_turn and (
+                not respect_arm_turn or (wp not in no_turn_arm and not wp.endswith(("_a", "_b", "_m")))
+            )
             if can_turn_here:
                 for nh in HEADINGS:
                     if nh == h:
@@ -244,6 +247,10 @@ def _transport_box_grasp(
                         heapq.heappush(pq, (nc, counter, nxt_state))
                         counter += 1
                 elif eh == opp:
+                    # Never back into a dead-end alcove while carrying a box ahead of the base
+                    # (the base would have to enter past the alcove center into the back wall).
+                    if nb == target_wp and len(adj[nb]) <= 1 and nb.startswith("a"):
+                        continue
                     nxt_state = (nb, h)
                     nc = cost + elen + 0.7
                     if nc < best.get(nxt_state, float("inf")):

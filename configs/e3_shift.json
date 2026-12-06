@@ -1,27 +1,33 @@
 {
-  "name": "E3",
+  "name": "E3-CUDA",
   "split": "test_id",
-  "n": 32,
+  "n": 48,
+  "planner_mode": "hierarchical",
+  "tuned_fewshot": true,
   "planners": [
     "naive",
     "oracle",
     "llm",
     "tuned_A",
+    "tuned_A_repair",
     "tuned_B",
-    "tuned_dpo"
+    "tuned_B_repair",
+    "tuned_dpo_B",
+    "tuned_dpo_B_repair"
   ],
   "llm_provider": "hf",
   "tuned_provider": "hf",
   "model": "Qwen/Qwen2.5-3B-Instruct",
+  "max_tokens": 260,
   "adapters": {
     "tuned_A": "runs/sft_3060_A",
     "tuned_B": "runs/sft_3060_B",
-    "tuned_dpo": "runs/dpo_3060_A"
+    "tuned_dpo_B": "runs/dpo_3060_B"
   },
   "robot_configs": {
     "A": "configs/robot_default.json",
     "B": "configs/robot_tight.json"
   },
-  "output_dir": "results/e3",
+  "output_dir": "results/e3_cuda",
   "K": 3
 }

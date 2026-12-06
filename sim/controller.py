@@ -96,12 +96,14 @@ class MuJoCoController:
         self.robot_geoms = self.base_geoms | self.arm_geoms
         self.geom_to_box: dict[int, str] = {gid: bname for bname, gid in self.box_geom_ids.items()}
 
-        # Actuator setpoints
+        # Actuator setpoints & smooth velocity ramp state
         self.arm_target = 0.0
         self.lift_target = 0.0
         self.finger_target = 0.055  # open (31.8 cm span, safely narrower than chassis width)
         self.held_box: str | None = None
         self.hand_open = True
+        self._v_cur = 0.0
+        self._w_cur = 0.0
 
         # Optional 3D frame recording
         self.record_frames = record_frames
@@ -137,16 +139,21 @@ class MuJoCoController:
     def _apply_actuators(self, v_cmd: float, w_cmd: float, *, max_push_force: float | None = None) -> None:
         v_cmd = max(-self.rb.v_max, min(self.rb.v_max, v_cmd))
         w_cmd = max(-self.rb.w_max, min(self.rb.w_max, w_cmd))
-        wl = (v_cmd - 0.5 * w_cmd * self.track) / WHEEL_RADIUS
-        wr = (v_cmd + 0.5 * w_cmd * self.track) / WHEEL_RADIUS
+        # Slew-rate limit wheel commands so sudden steps never pitch the chassis or lift drive wheels
+        dv_lim = 2.2 * self.cfg.timestep
+        dw_lim = 5.5 * self.cfg.timestep
+        self._v_cur += max(-dv_lim, min(dv_lim, v_cmd - self._v_cur))
+        self._w_cur += max(-dw_lim, min(dw_lim, w_cmd - self._w_cur))
+        wl = (self._v_cur - 0.5 * self._w_cur * self.track) / WHEEL_RADIUS
+        wr = (self._v_cur + 0.5 * self._w_cur * self.track) / WHEEL_RADIUS
         if max_push_force is not None:
             # Map total forward push force limit to wheel torque limit: F_total = (tau_l + tau_r) / r
             max_wheel_tau = max(1.0, 0.5 * max_push_force * WHEEL_RADIUS)
             self.model.actuator_forcerange[self.act_wl] = [-max_wheel_tau, max_wheel_tau]
             self.model.actuator_forcerange[self.act_wr] = [-max_wheel_tau, max_wheel_tau]
         else:
-            self.model.actuator_forcerange[self.act_wl] = [-45.0, 45.0]
-            self.model.actuator_forcerange[self.act_wr] = [-45.0, 45.0]
+            self.model.actuator_forcerange[self.act_wl] = [-18.0, 18.0]
+            self.model.actuator_forcerange[self.act_wr] = [-18.0, 18.0]
         self.data.ctrl[self.act_wl] = wl
         self.data.ctrl[self.act_wr] = wr
         self.data.ctrl[self.act_arm] = self.arm_target
@@ -319,6 +326,7 @@ class MuJoCoController:
         was_holding = self.held_box
         cost = 0.0
         _, _, th0 = self.robot_pose()
+        cardinal_th = round(th0 / (0.5 * math.pi)) * (0.5 * math.pi)
         if self.held_box is not None:
             # Lower box smoothly to floor, open jaws wide, then release weld cleanly
             self.lift_target = 0.0
@@ -331,19 +339,20 @@ class MuJoCoController:
         self.finger_target = 0.055
         for _ in range(20):
             cost += self._step_sim(0.0, 0.0)
-        # Gently retreat 22 cm with locked heading so fingers clear the released box cleanly
+        # Gently retreat 22 cm with locked cardinal heading so fingers clear the released box cleanly
         if was_holding is not None:
             rx0, ry0, _ = self.robot_pose()
             for _ in range(70):
                 rx, ry, th = self.robot_pose()
                 if math.hypot(rx - rx0, ry - ry0) >= 0.22:
                     break
-                w_hold = max(-self.rb.w_max, min(self.rb.w_max, 4.0 * _wrap(th0 - th)))
+                w_hold = max(-self.rb.w_max, min(self.rb.w_max, 4.0 * _wrap(cardinal_th - th)))
                 cost += self._step_sim(-0.30, w_hold)
                 reason, _, _ = self._inspect_contacts(allowed_box=was_holding, action_name="open-hand-retreat")
                 if reason:
                     break
-            self._step_sim(0.0, 0.0)
+            for _ in range(10):
+                cost += self._step_sim(0.0, 0.0)
         return ActionOutcome(True, message="hand open", sim_time=0.65, cost=cost)
 
     def exec_turn(self, loc: str, h1: str, h2: str) -> ActionOutcome:
@@ -539,13 +548,14 @@ class MuJoCoController:
             if use_box_target and not tight_passage:
                 lat_tol = 0.08
             elif tight_passage:
-                lat_tol = 0.03
-            elif wp_b.kind in ("door-approach", "alcove-mouth"):
                 lat_tol = 0.025
+            elif wp_b.kind in ("door-approach", "alcove-mouth"):
+                lat_tol = 0.02
             else:
-                lat_tol = 0.05
+                lat_tol = 0.045
+            overshoot_lat = (lat_tol + 0.015) if wp_b.kind in ("door-approach", "alcove-mouth") else min(0.08, lat_tol + 0.035)
             reached = (dist < 0.03) or (abs(along) < 0.035 and abs(lat) < lat_tol) or (
-                along <= 0.015 and abs(lat) < min(0.08, lat_tol + 0.035)
+                along <= 0.015 and abs(lat) < overshoot_lat
             )
             if reached:
                 # Brake smoothly and snap final heading cleanly onto target_th (< 0.5 deg) before returning
@@ -681,18 +691,18 @@ class MuJoCoController:
         self.data.eq_active[wid] = 1
         self.held_box = obj_name
 
-        # Lift cleanly off the floor while actively holding heading steady
+        # Lift cleanly off the floor while actively holding cardinal heading steady
         self.lift_target = 0.055
         for _ in range(25):
             _, _, th_now = self.robot_pose()
-            w_hold = max(-self.rb.w_max, min(self.rb.w_max, 5.0 * _wrap(th - th_now)))
+            w_hold = max(-self.rb.w_max, min(self.rb.w_max, 5.0 * _wrap(cardinal_th - th_now)))
             cost += self._step_sim(0.0, w_hold)
 
         # If grasping at an open room waypoint (not a tight alcove or doorway), pull the robot base
         # forward onto `loc` so any subsequent 90-degree turn rotates cleanly on the waypoint grid.
         wp = self.wp_map[loc]
         if wp.kind in ("room-center", "spot", "zone") and loc not in self.layout.no_turn_arm:
-            c_th, s_th = math.cos(th), math.sin(th)
+            c_th, s_th = math.cos(cardinal_th), math.sin(cardinal_th)
             # Check room ahead before advancing so we never push the lifted box into a wall
             for _ in range(180):
                 rx_c, ry_c, th_c = self.robot_pose()
@@ -704,12 +714,13 @@ class MuJoCoController:
                 if not self._point_clear_of_walls(bx_c, by_c, margin=0.5 * max(bobj.sx, bobj.sy) + 0.14):
                     break
                 v_adv = min(self.rb.v_max, max(0.12, 1.8 * along))
-                w_adv = max(-self.rb.w_max, min(self.rb.w_max, 4.0 * _wrap(th - th_c)))
+                w_adv = max(-self.rb.w_max, min(self.rb.w_max, 4.0 * _wrap(cardinal_th - th_c)))
                 cost += self._step_sim(v_adv, w_adv)
                 reason, _, _ = self._inspect_contacts(allowed_box=obj_name, action_name="grasp-center")
                 if reason:
                     break
-            self._step_sim(0.0, 0.0)
+            for _ in range(10):
+                cost += self._step_sim(0.0, 0.0)
         return ActionOutcome(True, message=f"grasped {obj_name}", sim_time=0.40, cost=cost)
 
     def _point_clear_of_walls(self, px: float, py: float, margin: float) -> bool:
@@ -852,8 +863,11 @@ class MuJoCoController:
 
             v_cmd = min(push_v_max, max(0.16, 1.8 * along))
             th_err = _wrap(target_th - th)
-            lat = -(bx - rx) * dy + (by - ry) * dx
-            w_cmd = max(-self.rb.w_max, min(self.rb.w_max, 3.0 * th_err + 1.5 * lat))
+            box_lat = -(wp_b.x - bx) * dy + (wp_b.y - by) * dx
+            rel_lat_err = -(bx - rx) * dy + (by - ry) * dx
+            # Guide pushed box gently onto the waypoint centerline while tracking behind box center
+            steer_lat = max(-0.18, min(0.18, 1.2 * rel_lat_err + 1.4 * box_lat))
+            w_cmd = max(-self.rb.w_max, min(self.rb.w_max, 3.5 * th_err + steer_lat))
             cost += self._step_sim(v_cmd, w_cmd, max_push_force=max(self.rb.max_push_force, 2.2 * req_force + 18.0))
 
             reason, msg, pf = self._inspect_contacts(

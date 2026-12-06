@@ -13,7 +13,7 @@ Crucially, **continuous physics is hidden from the LLM**: exact doorway widths, 
 ## Research Questions
 
 1. **Q1 (Compositional & Task-Family Generalization — E1 vs. E2):** Does a planner fine-tuned on 2–3 room layouts (`relocate`, `relocate_return`, `no_turn`, `blocked_door`) generalize to larger 4–5 room layouts and the held-out multi-object `multi_relocate` family?
-2. **Q2 (Symbolic Task Structure vs. Robot Capability Limits — E3 via `with_robot`):** When we swap the robot's physical spec (`configs/robot_default.json` → `configs/robot_tight.json`: wider base, longer extended arm `arm_extra=0.38 m`, lower push force `16 N`, lower gripper payload `3.8 kg`), does fine-tuning transfer symbolic TAMP reasoning or overfit to Config A's physical limits?
+2. **Q2 (Symbolic Task Structure vs. Robot Capability Limits — E3 via `with_robot`):** When we swap the robot's physical spec (`configs/robot_default.json` Lifter: `width=0.40 m, arm_extra=0.30 m, max_grasp=7.0 kg, max_push=30 N` → `configs/robot_tight.json` Pusher: `width=0.44 m, arm_extra=0.34 m, max_grasp=3.5 kg, max_push=48 N`), does fine-tuning transfer symbolic TAMP reasoning or overfit to Config A's physical limits?
 
 ---
 
@@ -23,7 +23,7 @@ Crucially, **continuous physics is hidden from the LLM**: exact doorway widths, 
 | --- | --- |
 | `domain.pddl` | PDDL domain (`mobile-grasp-push`) with `:conditional-effects` & `:negative-preconditions` |
 | `env/` | `models.py`, `geometry.py` (`OccupancyGrid`), `layout_generator.py` (`with_robot`), `pddl.py`, `render_2d.py` |
-| `planner/` | `validator.py` (exact PDDL validator), `symbolic.py` (graph-search planners & CoT generator), `generate_plans.py` (Anthropic/OpenAI/HF/MLX clients), `repair.py` (in-context feedback loop) |
+| `planner/` | `validator.py` (exact PDDL validator), `symbolic.py` (graph-search planners & CoT generator), `hierarchical.py` (macro-skill CoT planner & PDDL compiler), `generate_plans.py` (Anthropic/OpenAI/Gemini/OpenRouter/HF/MLX clients), `repair.py` (in-context feedback loop) |
 | `sim/` | `mjcf.py` (procedural 3D MuJoCo rooms + wheeled base + telescoping arm + parallel gripper), `controller.py` (closed-loop trajectory tracking & contact/force verification), `verifier.py`, `render.py` (3D GIF/PNG exporter) |
 | `data/` | `generate.py` — rolls out candidate plans in MuJoCo to write `.scenarios.jsonl`, `.sft.jsonl`, and `.dpo.jsonl` |
 | `train/` | `sft_qlora.py` & `dpo_qlora.py` (RTX 3060 12 GB NF4 QLoRA), `sft_mlx.py` (Apple Silicon MLX QLoRA) |
@@ -43,12 +43,13 @@ uv pip install --python .venv/bin/python -e '.[dev]'
 .venv/bin/python -m pytest -v
 ```
 
-### RTX 3060 (12 GB CUDA) — CoT SFT + DPO + Full Eval
+### CUDA GPU (RTX 3060 12 GB / 3090 / 4090 / A100) — CoT SFT + DPO + Full Eval
 ```bash
 pip install -e '.[cuda,dev]'
-bash scripts/run_3060_pipeline.sh
+bash scripts/run_cuda_pipeline.sh --quick   # ~4 min smoke test
+bash scripts/run_cuda_pipeline.sh           # full paper-grade run (E1/E2 n=64, E3 n=48x2)
 ```
-See [GPU_RUNBOOK.md](GPU_RUNBOOK.md) for step-by-step RTX 3060 instructions and VRAM estimates.
+See [GPU_RUNBOOK.md](GPU_RUNBOOK.md) for auto-VRAM selection (4-bit NF4 vs. bf16) and step-by-step CUDA instructions.
 
 ### Apple Silicon Mac (optional local MLX fine-tuning)
 ```bash
@@ -61,18 +62,24 @@ uv pip install --python .venv/bin/python -e '.[mlx]'
 ## Key Commands
 
 ```bash
-# 1. Generate MuJoCo-verified CoT SFT & DPO datasets (runs on CPU!)
-.venv/bin/python scripts/generate_data.py --split train --n 200 --robot-config configs/robot_default.json --out data/out/train_A.labeled.jsonl
-.venv/bin/python scripts/generate_data.py --split train --n 240 --robot-config configs/robot_tight.json   --out data/out/train_B.labeled.jsonl
+# 1. Generate MuJoCo-verified Hierarchical CoT SFT (Turn-1 + Turn-2 Repair) & DPO datasets (runs on CPU!)
+.venv/bin/python scripts/generate_data.py --mode hierarchical --split train --n 200 --robot-config configs/robot_default.json --out data/out/train_A.labeled.jsonl
+.venv/bin/python scripts/generate_data.py --mode hierarchical --split train --n 240 --robot-config configs/robot_tight.json   --out data/out/train_B.labeled.jsonl
 
 # 2. Dry-run training configs on laptop (verifies JSONL format & token counts)
 .venv/bin/python train/sft_qlora.py --config configs/sft_3060_A.json --dry-run
 .venv/bin/python train/dpo_qlora.py --config configs/dpo_3060_A.json --dry-run
 
-# 3. Run baseline or full LLM experiments (E1, E2, E3)
+# 3. Run baseline, local MLX, or frontier LLM experiments (E1, E2, E3)
 .venv/bin/python scripts/run_experiment.py configs/e1_id.json --planners naive,oracle
 .venv/bin/python scripts/run_experiment.py configs/e2_ood.json --planners naive,oracle --compare results/e1/metrics.json
 .venv/bin/python scripts/run_experiment.py configs/e3_shift.json --planners naive,oracle
+
+# 3b. Run frontier LLM evaluation (zero extra installs — set ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY)
+export ANTHROPIC_API_KEY=...  # or OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY
+.venv/bin/python scripts/run_experiment.py configs/e1_frontier.json --provider anthropic --model claude-sonnet-4-20250514
+.venv/bin/python scripts/run_experiment.py configs/e2_frontier.json --provider anthropic --model claude-sonnet-4-20250514 --compare results/e1_frontier/metrics.json
+.venv/bin/python scripts/run_experiment.py configs/e3_frontier.json --provider anthropic --model claude-sonnet-4-20250514
 
 # 4. Build summary Markdown/LaTeX tables & overview plots
 .venv/bin/python scripts/summarize_results.py

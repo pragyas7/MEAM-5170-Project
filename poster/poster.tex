@@ -115,14 +115,14 @@
 \hfill
 \begin{minipage}[c]{0.32\linewidth}
   \begin{tabular}{@{}c@{\hspace{18pt}\color{white!25!navy}\vrule width 1.2pt\hspace{18pt}}c@{}}
-    {\fontsize{46}{50}\selectfont\bfseries\color{white} 68.8\%} &
-    {\fontsize{46}{50}\selectfont\bfseries\color{white} 37.5\%} \\[4pt]
-    {\fontsize{16.5}{20}\selectfont\color{white!82!navytint} E1 MuJoCo Success} &
-    {\fontsize{16.5}{20}\selectfont\color{white!82!navytint} E2 OOD \& E3 Shift} \\
-    {\fontsize{15}{19}\selectfont\color{white!62!navytint} 91.7\% of Search Oracle} &
-    {\fontsize{15}{19}\selectfont\color{white!62!navytint} 90.0\% of Config B Oracle} \\[12pt]
+    {\fontsize{46}{50}\selectfont\bfseries\color{white} 81.2\%} &
+    {\fontsize{46}{50}\selectfont\bfseries\color{white} 70.3\%} \\[4pt]
+    {\fontsize{16.5}{20}\selectfont\color{white!82!navytint} E1 ID \& E3-B Shift} &
+    {\fontsize{16.5}{20}\selectfont\color{white!82!navytint} E2 Unseen OOD} \\
+    {\fontsize{15}{19}\selectfont\color{white!62!navytint} 92.9\% of Config B Oracle} &
+    {\fontsize{15}{19}\selectfont\color{white!62!navytint} 50\% on 0-Shot 2-Box Tasks} \\[12pt]
     \multicolumn{2}{@{}c@{}}{\color{white!25!navy}\rule{0.96\linewidth}{1pt}} \\[8pt]
-    \multicolumn{2}{@{}c@{}}{{\fontsize{17.5}{21}\selectfont\bfseries\color{white} 100\% PDDL Valid \quad$\cdot$\quad 1.7--1.8$\times$ Fewer Sim Calls}}
+    \multicolumn{2}{@{}c@{}}{{\fontsize{17.5}{21}\selectfont\bfseries\color{white} 100\% PDDL Valid (E1) \quad$\cdot$\quad 2.0--3.2$\times$ Fewer Sim Calls}}
   \end{tabular}
 \end{minipage}
 \end{tcolorbox}
@@ -176,7 +176,7 @@ Symbolically valid PDDL plans routinely fail in 3D MuJoCo due to \textbf{hidden 
 \begin{minipage}[c]{0.41\linewidth}
   \includegraphics[width=\linewidth]{figs/robot_iso_clean.png}
   \vspace{4pt}
-  {\captionfont\textbf{Fig. 2:} Custom differential-drive manipulator ($0.50\times0.40\text{ m}$, $18\text{ kg}$ axle weight, telescoping arm, weld grasp).}
+  {\captionfont\textbf{Fig. 2:} Custom differential-drive manipulator ($0.50\times0.40\text{ m}$, $28\text{ kg}$ rear counterweight, telescoping arm, weld grasp).}
 \end{minipage}%
 \hfill
 \begin{minipage}[c]{0.55\linewidth}
@@ -226,7 +226,7 @@ Symbolically valid PDDL plans routinely fail in 3D MuJoCo due to \textbf{hidden 
 
 \vspace{14pt}
 \smallfont
-\textbf{Prompt-Masked Multi-Turn SFT (Apple MLX):} Paired Turn-1 optimal plans + Turn-2 MuJoCo repairs (\texttt{v2\_A}: 179+204; \texttt{v2\_B}: 108+137 incl. 25 \texttt{grasp\_too\_heavy $\to$ push}). Loss applies \emph{only} to the final verified turn (val loss $2.57 \to 0.104$).
+\textbf{Prompt-Masked Multi-Turn SFT (Apple MLX):} Balanced Turn-1 optimal plans + Turn-2 MuJoCo repairs (\texttt{train\_A}: 488+219, 93.9\% feas.; \texttt{train\_B}: 472+225, 90.8\% feas., incl. 48 \texttt{grasp\_too\_heavy $\to$ push}). Loss applies \emph{only} to the verified response; early-stopped LoRA preserves compositional OOD generalization.
 \end{card}
 
 \end{minipage}%
@@ -246,14 +246,14 @@ Symbolically valid PDDL plans routinely fail in 3D MuJoCo due to \textbf{hidden 
 \vspace{10pt}
 \smallfont
 \begin{itemize}[itemsep=10pt]
-  \item \textbf{Flat Waypoint PDDL Collapses on 3B Models (RTX 3090, $n=40$):} Zero-shot hits \textbf{0.0\%}; QLoRA SFT \& DPO reach only \textbf{7.5\%} PDDL valid / \textbf{2.5\%} MuJoCo due to graph edge hallucinations.
-  \item \textbf{Single-Turn vs. Multi-Turn SFT Tradeoff:} Single-turn hierarchical SFT hits 62.5\% 1-shot, but emits \textbf{0 push plans} and breaks repair (\textbf{+0.0 pp}, 12/12 malformed). Multi-turn SFT unlocks \textbf{+40.7 pp} recovery (\textbf{68.8\%}) and active \texttt{grasp $\leftrightarrow$ push} switching.
+  \item \textbf{Flat Waypoint PDDL Collapses on 3B Models ($n=32$):} Zero-shot flat PDDL hits \textbf{0.0\% [0, 11]} PDDL valid and \textbf{0.0\%} MuJoCo success (25 invalid preconditions, 7 malformed plans) due to multi-hop waypoint edge hallucinations.
+  \item \textbf{Hierarchical CoT + Multi-Turn Repair SFT ($n=64$):} Compiling 4 macro skills raises 0-shot to \textbf{21.9\%} (28.1\% w/ repair); balanced multi-turn QLoRA reaches \textbf{100.0\% PDDL valid} and \textbf{81.2\% [70, 89]} MuJoCo success ($p < 10^{-4}$ vs. 0-shot, $p = 0.0034$ vs. \texttt{naive}).
 \end{itemize}
 
 \vspace{14pt}
 \begin{strip}[navy]
 \smallfont
-\textbf{Key Ablation Takeaway:} Flat PDDL (2.5\%) $\longrightarrow$ Hierarchical 1-Turn SFT (62.5\%, 0 repairs) $\longrightarrow$ \textbf{Multi-Turn Repair SFT (68.8\%, 100\% PDDL valid, 13/32 closed-loop recoveries)}.
+\textbf{Key Ablation Takeaway:} Flat PDDL (0.0\%) $\longrightarrow$ Hierarchical 0-Shot (21.9\%) $\longrightarrow$ \textbf{Multi-Turn Repair SFT (81.2\%, 100\% PDDL valid, $p < 10^{-4}$)}.
 \end{strip}
 \end{card}
 
@@ -273,21 +273,21 @@ Symbolically valid PDDL plans routinely fail in 3D MuJoCo due to \textbf{hidden 
 \setlength{\tabcolsep}{7pt}
 \begin{tabular}{@{}lrrrrr@{}}
 \toprule
-\textbf{Planner} & \textbf{E1 PDDL} & \textbf{E1 MuJoCo} & \textbf{E2 PDDL} & \textbf{E2 MuJoCo} & \textbf{Calls (E1/E2)} \\
+\textbf{Planner ($n=64$)} & \textbf{E1 PDDL} & \textbf{E1 MuJoCo} & \textbf{E2 PDDL} & \textbf{E2 MuJoCo} & \textbf{Calls (E1/E2)} \\
 \midrule
-\texttt{naive} & 100.0\% & 53.1\% & 100.0\% & 21.9\% & 13.0 / 16.7 \\
-\texttt{search\_oracle} & 100.0\% & 75.0\% & 96.9\% & 59.4\% & 40.6 / 60.4 \\
-\texttt{llm\_repair} (0-shot) & 50.0\% & 40.6\% & 31.2\% & 25.0\% & 13.9 / 13.0 \\
+\texttt{naive} & 100.0\% & 64.1\% & 100.0\% & 65.6\% & 12.6 / 23.6 \\
+\texttt{search\_oracle} & 100.0\% & 92.2\% & 100.0\% & 95.3\% & 45.8 / 96.7 \\
+\texttt{llm\_repair} (0-shot) & 39.1\% & 28.1\% & 45.3\% & 35.9\% & 8.0 / 15.5 \\
 \rowcolor{crimsontint}
-\textbf{\texttt{tuned\_A\_repair} (ours)} & \textbf{100.0\%} & \textbf{68.8\%} & \textbf{90.6\%} & \textbf{37.5\%} & \textbf{24.4 / 34.3} \\
+\textbf{\texttt{tuned\_A\_repair} (ours)} & \textbf{100.0\%} & \textbf{81.2\%} & \textbf{87.5\%} & \textbf{70.3\%} & \textbf{22.5 / 30.4} \\
 \bottomrule
 \end{tabular}
 
 \vspace{14pt}
 \raggedright\smallfont
 \begin{itemize}[itemsep=7pt]
-  \item \textbf{Matches \texttt{search\_oracle} on 3/4 ID families:} Achieves \textbf{91.7\% of oracle} overall (\textbf{+28.1 pp} vs. \texttt{llm\_repair}, \textbf{+15.6 pp} vs. \texttt{naive}) at \textbf{1.7$\times$ fewer sim calls}.
-  \item \textbf{Scales to 4--5 Rooms \& 2-Box OOD (E2):} Retains \textbf{90.6\%} PDDL validity, beats \texttt{naive} by \textbf{+15.6 pp}, and doubles \texttt{llm\_repair} on unseen 2-box \texttt{multi\_relocate} (25\% vs. 12.5\%).
+  \item \textbf{Strong In-Distribution Grounding (E1):} Reaches \textbf{88.1\% of oracle} (\textbf{+53.1 pp} vs. \texttt{llm\_repair}, \textbf{+17.2 pp} vs. \texttt{naive}, McNemar $p=0.0034$) at \textbf{2.0$\times$ fewer sim calls}.
+  \item \textbf{Compositional OOD Generalization (E2):} Retains \textbf{87.5\%} PDDL validity, beats \texttt{naive} (\textbf{70.3\%} vs. 65.6\%) and \texttt{llm} ($p < 10^{-4}$) at \textbf{3.2$\times$ fewer sim calls}, and doubles 0-shot on unseen 2-box \texttt{multi\_relocate} (\textbf{50\%} vs. 25\%).
 \end{itemize}
 \end{card}
 
@@ -311,22 +311,22 @@ Symbolically valid PDDL plans routinely fail in 3D MuJoCo due to \textbf{hidden 
 \setlength{\tabcolsep}{7pt}
 \begin{tabular}{@{}lrrrr@{}}
 \toprule
-\textbf{Planner ($n=24$)} & \textbf{Config A} & \textbf{Config B} & \textbf{A$\to$B $\Delta$} & \textbf{B Push Wins} \\
+\textbf{Planner ($n=48$)} & \textbf{Config A} & \textbf{Config B} & \textbf{A$\to$B $\Delta$} & \textbf{B Push Wins} \\
 \midrule
-\texttt{naive} & 45.8\% & 20.8\% & $-$25.0 pp & 0 \\
-\texttt{search\_oracle} & 66.7\% & 41.7\% & $-$25.0 pp & 4 \\
-\texttt{tuned\_A} (1-shot) & 29.2\% & 16.7\% & $-$12.5 pp & 2 \\
-\texttt{tuned\_A\_repair} & 58.3\% & 33.3\% & $-$25.0 pp & 2 \\
-\texttt{tuned\_B} (1-shot) & 54.2\% & 25.0\% & $-$29.2 pp & 0 \\
+\texttt{naive} & 64.6\% & 54.2\% & $-$10.4 pp & 0 \\
+\texttt{search\_oracle} & 93.8\% & 87.5\% & $-$6.2 pp & 14 \\
+\texttt{tuned\_A} (1-shot) & 77.1\% & 62.5\% & $-$14.6 pp & 0 \\
+\texttt{tuned\_A\_repair} & 81.2\% & 68.8\% & $-$12.5 pp & 2 \\
+\texttt{tuned\_B} (1-shot) & 72.9\% & 62.5\% & $-$10.4 pp & 6 \\
 \rowcolor{crimsontint}
-\textbf{\texttt{tuned\_B\_repair} (ours)} & \textbf{54.2\%} & \textbf{37.5\%} & \textbf{$-$16.7 pp} & \textbf{3 / 3} \\
+\textbf{\texttt{tuned\_B\_repair} (ours)} & \textbf{83.3\%} & \textbf{81.2\%} & \textbf{$-$2.1 pp} & \textbf{9} \\
 \bottomrule
 \end{tabular}
 
 \vspace{14pt}
 \begin{strip}[navy]
 \smallfont
-\textbf{Closed-Loop Repair Bridges Hidden Hardware Shift:} Under Config B ($3.5\text{ kg}$ grasp limit), 1-shot models stall (16.7--25.0\%). Multi-turn repair lifts \texttt{tuned\_A\_repair} to \textbf{33.3\%} (\textbf{+16.7 pp} without retraining) and \textbf{\texttt{tuned\_B\_repair} to 37.5\% (90\% of oracle, 100\% PDDL valid)}, switching \texttt{grasp $\to$ push} on Attempt 2 on \textbf{all 3 push-only heavy boxes}.
+\textbf{Closed-Loop Repair Bridges Hidden Hardware Shift:} Under Config B ($3.5\text{ kg}$ grasp limit), \texttt{tuned\_A} drops $-$14.6 pp (10 \texttt{grasp\_too\_heavy} fails). Multi-turn repair lifts \texttt{tuned\_B\_repair} to \textbf{81.2\% [68, 90] (92.9\% of oracle, $-$2.1 pp shift, McNemar $p=0.0039$ vs. \texttt{tuned\_A}, $p=0.0002$ vs. \texttt{naive})}, actively switching \texttt{grasp $\to$ push} across \textbf{9 heavy-box wins}.
 \end{strip}
 \end{card}
 
@@ -338,9 +338,9 @@ Symbolically valid PDDL plans routinely fail in 3D MuJoCo due to \textbf{hidden 
 
 \smallfont
 \begin{itemize}[itemsep=10pt]
-  \item \textbf{Control Ceiling is the \#1 Bottleneck:} Axle balancing and doorway alignment lifted \texttt{search\_oracle} to 75.0\% (E1) / 59.4\% (E2), yet 25--40\% still clip tight doorways under proportional tracking $\to$ \textbf{whole-body MPC} is the key path above 90\%.
-  \item \textbf{Turn-1 / Turn-2 Balance \& DPO:} A 53\% Turn-2 mix made 1-shot \texttt{tuned\_A} over-guess \texttt{push} (28.1\% $\to$ 68.8\% after repair). Reweighting (75/25) + \textbf{hierarchical DPO} will keep strong 1-shot priors.
-  \item \textbf{Physical Conditioning:} Adding noisy visual/tactile mass estimates to the scene graph reduces avoidable Attempt-1 failures.
+  \item \textbf{LoRA Overfitting vs. Compositional OOD:} Over-training single-box SFT (200 iters) degrades unseen 2-box \texttt{multi\_relocate} from 75\% to 0\%; early-stopped LoRA + shared 2-shot ID prompting restores \textbf{50\%} OOD 2-box success.
+  \item \textbf{Hybrid Simulator Monitors:} Rigid-body wheel traction, collisions, and sliding run in MuJoCo, while payload/fragility/slip limits and corner push-alignment use analytical monitors; full contact-rich manipulation MPC is future work.
+  \item \textbf{Frontier LLMs \& Hierarchical DPO:} Comparing our 3B fine-tuned planner against frontier API models (Claude/GPT/Gemini) and adding preference optimization (DPO) on MuJoCo pairs are direct next steps.
 \end{itemize}
 
 \vspace{14pt}
@@ -356,7 +356,7 @@ Symbolically valid PDDL plans routinely fail in 3D MuJoCo due to \textbf{hidden 
   boxrule=0pt
 ]
 {\fontsize{19.5}{25.5}\selectfont\color{white}
-\textbf{Takeaway:} Hierarchical skill compilation + multi-turn MuJoCo repair turns a 3B LLM from \textbf{0\%} (flat PDDL) into a closed-loop TAMP planner at \textbf{90--92\% of search oracle} across unseen topologies and hardware shifts at \textbf{1.7--1.8$\times$ lower sim cost}.}
+\textbf{Takeaway:} Hierarchical skill compilation + multi-turn MuJoCo repair turns a 3B LLM from \textbf{0\%} (flat PDDL) into a closed-loop TAMP planner hitting \textbf{81.2\% (E1)}, \textbf{70.3\% (E2 OOD)}, and \textbf{81.2\% (E3 Config B)} at \textbf{2.0--3.2$\times$ lower sim cost}.}
 \end{tcolorbox}
 \end{card}
 
@@ -370,6 +370,6 @@ Symbolically valid PDDL plans routinely fail in 3D MuJoCo due to \textbf{hidden 
 {\fontsize{16}{20}\selectfont\color{muted}
 \textbf{MEAM 5170 Final Project} $\cdot$ University of Pennsylvania \hfill
 \texttt{MuJoCo 4.1} $\cdot$ \texttt{domain.pddl} $\cdot$ \texttt{Qwen2.5-3B-Instruct-4bit} $\cdot$ \texttt{Apple MLX QLoRA} \hfill
-15/15 unit tests passing $\cdot$ Verified in \texttt{results/report\_v2/}}
+22/22 unit tests passing $\cdot$ Verified in \texttt{results/report\_mlx/}}
 
 \end{document}

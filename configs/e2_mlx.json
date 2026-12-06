@@ -1,7 +1,8 @@
 {
   "name": "E2-MLX",
   "split": "test_ood",
-  "n": 40,
+  "n": 64,
+  "planner_mode": "hierarchical",
   "planners": [
     "naive",
     "oracle",
@@ -13,6 +14,7 @@
   "llm_provider": "mlx",
   "tuned_provider": "mlx",
   "model": "mlx-community/Qwen2.5-3B-Instruct-4bit",
+  "max_tokens": 260,
   "adapters": {
     "tuned_A": "runs/mlx_sft_A"
   },

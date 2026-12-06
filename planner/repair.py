@@ -26,6 +26,7 @@ def run_llm_with_repair(
     t0 = time.perf_counter()
     total_sim_calls = 0
     last_result = None
+    best_valid = None
     last_raw = ""
 
     for attempt in range(1, max(1, K) + 1):
@@ -67,11 +68,15 @@ def run_llm_with_repair(
         res.wall_time = time.perf_counter() - t0
         res.raw_response = last_raw
         last_result = res
+        if res.pddl_valid and best_valid is None:
+            best_valid = res
         if res.success:
             return res
         history.append({"response": last_raw, "feedback": res.feedback_text()})
 
-    assert last_result is not None
-    last_result.wall_time = time.perf_counter() - t0
-    last_result.sim_calls = total_sim_calls
-    return last_result
+    out = best_valid or last_result
+    assert out is not None
+    out.attempts = max(1, K)
+    out.wall_time = time.perf_counter() - t0
+    out.sim_calls = total_sim_calls
+    return out

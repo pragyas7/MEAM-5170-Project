@@ -184,20 +184,20 @@ def build_mjcf(layout: Layout, sim_cfg: SimConfig | None = None) -> str:
       <freejoint name="robot_root"/>
       <geom name="robot_chassis" type="box" size="{half_l:.4f} {chassis_half_w:.4f} {CHASSIS_HALF_H:.4f}"
             mass="24.0" rgba="0.13 0.31 0.56 1" friction="0.2 0.005 0.0001" contype="1" conaffinity="1"/>
-      <!-- Battery counterweight centered over drive axle for balanced wheel traction -->
-      <geom name="robot_battery" type="box" pos="0 0 -0.02"
-            size="{0.30 * half_l:.4f} {0.75 * chassis_half_w:.4f} 0.045"
-            mass="18.0" rgba="0.10 0.24 0.44 1" contype="0" conaffinity="0"/>
+      <!-- Rear battery counterweight keeps both drive wheels firmly planted even with heavy front payload -->
+      <geom name="robot_battery" type="box" pos="{-0.55 * half_l:.4f} 0 -0.02"
+            size="{0.34 * half_l:.4f} {0.75 * chassis_half_w:.4f} 0.045"
+            mass="28.0" rgba="0.10 0.24 0.44 1" contype="0" conaffinity="0"/>
       <!-- Front bumper indicator & LiDAR puck (visual heading cue) -->
       <geom name="robot_front_bar" type="box" pos="{half_l - 0.015:.4f} 0 {CHASSIS_HALF_H + 0.015:.4f}"
             size="0.018 {0.75 * chassis_half_w:.4f} 0.015" rgba="0.95 0.62 0.12 1" contype="0" conaffinity="0"/>
       <geom name="robot_lidar" type="cylinder" pos="-0.06 0 {CHASSIS_HALF_H + 0.04:.4f}"
             size="0.065 0.04" rgba="0.16 0.20 0.26 1" contype="0" conaffinity="0"/>
 
-      <!-- Low-friction front and rear support casters (3 mm clearance so both drive wheels always carry load) -->
-      <geom name="caster_front" type="sphere" pos="{caster_x:.4f} 0 -{CHASSIS_Z - 0.043:.4f}" size="0.04"
+      <!-- Low-friction front and rear support casters (0.5 mm clearance prevents pitching/wheelies while keeping wheels loaded) -->
+      <geom name="caster_front" type="sphere" pos="{caster_x:.4f} 0 -{CHASSIS_Z - 0.0405:.4f}" size="0.04"
             mass="0.3" priority="1" friction="0.001 0.0001 0.0001" rgba="0.3 0.3 0.3 1" contype="1" conaffinity="1"/>
-      <geom name="caster_rear" type="sphere" pos="-{caster_x:.4f} 0 -{CHASSIS_Z - 0.043:.4f}" size="0.04"
+      <geom name="caster_rear" type="sphere" pos="-{caster_x:.4f} 0 -{CHASSIS_Z - 0.0405:.4f}" size="0.04"
             mass="0.3" priority="1" friction="0.001 0.0001 0.0001" rgba="0.3 0.3 0.3 1" contype="1" conaffinity="1"/>
 
       <!-- Left & right differential-drive wheels (priority=1 gives high rubber traction) -->
@@ -259,8 +259,8 @@ def build_mjcf(layout: Layout, sim_cfg: SimConfig | None = None) -> str:
   </equality>
 
   <actuator>
-    <velocity name="act_wheel_left" joint="jnt_wheel_left" kv="24.0" forcerange="-45 45"/>
-    <velocity name="act_wheel_right" joint="jnt_wheel_right" kv="24.0" forcerange="-45 45"/>
+    <velocity name="act_wheel_left" joint="jnt_wheel_left" kv="10.0" forcerange="-18 18"/>
+    <velocity name="act_wheel_right" joint="jnt_wheel_right" kv="10.0" forcerange="-18 18"/>
     <position name="act_arm_extend" joint="jnt_arm_extend" kp="800" kv="50" ctrlrange="0 {rb.arm_extra:.4f}" forcerange="-200 200"/>
     <position name="act_arm_lift" joint="jnt_arm_lift" kp="2200" kv="90" ctrlrange="0 0.06" forcerange="-350 350"/>
     <position name="act_finger_left" joint="jnt_finger_left" kp="80" kv="8" ctrlrange="-0.075 0.15" forcerange="-25 25"/>

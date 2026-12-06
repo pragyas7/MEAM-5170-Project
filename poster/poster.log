@@ -1,4 +1,4 @@
-This is pdfTeX, Version 3.141592653-2.6-1.40.29 (TeX Live 2026) (preloaded format=pdflatex 2026.3.22)  3 DEC 2026 01:47
+This is pdfTeX, Version 3.141592653-2.6-1.40.29 (TeX Live 2026) (preloaded format=pdflatex 2026.3.22)  6 DEC 2026 01:47
 entering extended mode
  restricted \write18 enabled.
  %&-line parsing enabled.
@@ -1135,31 +1135,31 @@ LaTeX Font Info:    Calculating math sizes for size <14.5> on input line 213.
 LaTeX Font Info:    Calculating math sizes for size <15> on input line 217.
 LaTeX Font Info:    Font shape `T1/phv/b/n' will be
 (Font)              scaled to size 13.77495pt on input line 222.
-<figs/flat_vs_hier.pdf, id=45, 730.6365pt x 300.80345pt>
+<figs/flat_vs_hier.pdf, id=45, 730.6365pt x 300.9465pt>
 File: figs/flat_vs_hier.pdf Graphic file (type pdf)
 <use figs/flat_vs_hier.pdf>
 Package pdftex.def Info: figs/flat_vs_hier.pdf  used on input line 243.
-(pdftex.def)             Requested size: 829.94318pt x 341.6894pt.
-<figs/q1_id_ood.pdf, id=46, 730.31972pt x 308.26291pt>
+(pdftex.def)             Requested size: 829.94318pt x 341.8519pt.
+<figs/q1_id_ood.pdf, id=46, 720.50871pt x 308.23032pt>
 File: figs/q1_id_ood.pdf Graphic file (type pdf)
 <use figs/q1_id_ood.pdf>
 Package pdftex.def Info: figs/q1_id_ood.pdf  used on input line 267.
-(pdftex.def)             Requested size: 829.94318pt x 350.31328pt.
-
-
-LaTeX Font Warning: Font shape `T1/cmtt/bx/n' in size <20> not available
-(Font)              Font shape `T1/cmtt/m/n' tried instead on input line 289.
-
+(pdftex.def)             Requested size: 829.94318pt x 355.04529pt.
 LaTeX Font Info:    Calculating math sizes for size <29> on input line 302.
-<figs/q2_shift.pdf, id=47, 730.31972pt x 301.91107pt>
+<figs/q2_shift.pdf, id=47, 730.6365pt x 301.87643pt>
 File: figs/q2_shift.pdf Graphic file (type pdf)
 <use figs/q2_shift.pdf>
 Package pdftex.def Info: figs/q2_shift.pdf  used on input line 305.
-(pdftex.def)             Requested size: 829.94318pt x 343.09499pt.
+(pdftex.def)             Requested size: 829.94318pt x 342.90822pt.
 LaTeX Font Info:    Font shape `T1/phv/m/n' will be
 (Font)              scaled to size 13.2999pt on input line 329.
 LaTeX Font Info:    Font shape `T1/phv/m/n' will be
 (Font)              scaled to size 9.49997pt on input line 329.
+
+
+LaTeX Font Warning: Font shape `T1/cmtt/bx/n' in size <20> not available
+(Font)              Font shape `T1/cmtt/m/n' tried instead on input line 329.
+
 LaTeX Font Info:    Font shape `T1/phv/m/n' will be
 (Font)              scaled to size 18.52493pt on input line 358.
 LaTeX Font Info:    Font shape `T1/phv/b/n' will be
@@ -1185,11 +1185,11 @@ L3 programming layer <2026-01-19>
 Here is how much of TeX's memory you used:
  22770 strings out of 467525
  490184 string characters out of 5418982
- 952415 words of memory out of 5000000
+ 954909 words of memory out of 5000000
  51257 multiletter control sequences out of 15000+600000
  751949 words of font info for 271 fonts, out of 8000000 for 9000
  1141 hyphenation exceptions out of 8191
- 98i,14n,108p,481b,1503s stack positions out of 10000i,1000n,20000p,200000b,200000s
+ 98i,14n,108p,503b,1503s stack positions out of 10000i,1000n,20000p,200000b,200000s
 </usr/local/texlive/2026/texmf-dist/fonts/type1/public/amsfonts/cm/cmmi12.pfb
 ></usr/local/texlive/2026/texmf-dist/fonts/type1/public/amsfonts/cm/cmr12.pfb><
 /usr/local/texlive/2026/texmf-dist/fonts/type1/public/amsfonts/cm/cmr17.pfb></u
@@ -1199,9 +1199,9 @@ local/texlive/2026/texmf-dist/fonts/type1/public/cm-super/sftt1728.pfb></usr/lo
 cal/texlive/2026/texmf-dist/fonts/type1/urw/helvetic/uhvb8a.pfb></usr/local/tex
 live/2026/texmf-dist/fonts/type1/urw/helvetic/uhvr8a.pfb></usr/local/texlive/20
 26/texmf-dist/fonts/type1/urw/helvetic/uhvro8a.pfb>
-Output written on poster.pdf (1 page, 432679 bytes).
+Output written on poster.pdf (1 page, 432057 bytes).
 PDF statistics:
- 364 PDF objects out of 1000 (max. 8388607)
+ 362 PDF objects out of 1000 (max. 8388607)
  84 compressed objects within 1 object stream
  0 named destinations out of 1000 (max. 500000)
  187 words of extra memory for PDF output out of 10000 (max. 10000000)

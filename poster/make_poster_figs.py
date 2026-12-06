@@ -89,30 +89,27 @@ def _labels(ax, bars, *, hi_idx: int | None = None, dy: float = 0.02, fs: float 
         )
 
 
-def make_flat_vs_hier(e1_v2: dict, e1_v1: dict) -> None:
+def make_flat_vs_hier(e1: dict, e1_flat: dict) -> None:
     cats = [
         "Flat PDDL\n0-shot",
-        "Flat PDDL\nSFT/DPO",
         "Hier CoT\n0-shot",
         "Hier CoT\n+ Repair",
-        "Hier SFT\n1-Turn",
-        "Hier SFT\nMulti-Turn\n(Ours)",
+        "Hier SFT\n1-shot",
+        "Hier SFT\n+ Repair\n(Ours)",
     ]
     pddl = [
-        0.00,
-        0.075,
-        e1_v2["planners"]["llm"]["pddl_valid_rate"],
-        e1_v2["planners"]["llm_repair"]["pddl_valid_rate"],
-        e1_v1["planners"]["tuned_A"]["pddl_valid_rate"],
-        e1_v2["planners"]["tuned_A_repair"]["pddl_valid_rate"],
+        e1_flat["planners"]["llm"]["pddl_valid_rate"],
+        e1["planners"]["llm"]["pddl_valid_rate"],
+        e1["planners"]["llm_repair"]["pddl_valid_rate"],
+        e1["planners"]["tuned_A"]["pddl_valid_rate"],
+        e1["planners"]["tuned_A_repair"]["pddl_valid_rate"],
     ]
     succ = [
-        0.00,
-        0.025,
-        e1_v2["planners"]["llm"]["success_rate"],
-        e1_v2["planners"]["llm_repair"]["success_rate"],
-        e1_v1["planners"]["tuned_A"]["success_rate"],
-        e1_v2["planners"]["tuned_A_repair"]["success_rate"],
+        e1_flat["planners"]["llm"]["success_rate"],
+        e1["planners"]["llm"]["success_rate"],
+        e1["planners"]["llm_repair"]["success_rate"],
+        e1["planners"]["tuned_A"]["success_rate"],
+        e1["planners"]["tuned_A_repair"]["success_rate"],
     ]
 
     x = np.arange(len(cats))
@@ -122,14 +119,15 @@ def make_flat_vs_hier(e1_v2: dict, e1_v1: dict) -> None:
     b2 = ax.bar(x + w / 2, succ, w, label="3D MuJoCo Success", color=NAVY, zorder=3)
     b2[-1].set_color(CRIMSON)
     _labels(ax, b1, fs=11.0)
-    _labels(ax, b2, hi_idx=5, fs=11.0)
+    _labels(ax, b2, hi_idx=4, fs=11.0)
 
     ax.set_xticks(x, cats, fontsize=12.5, fontweight="bold")
     ax.set_ylabel("E1 Rate", fontsize=14, fontweight="bold", labelpad=8)
     ax.legend(frameon=False, loc="upper left", ncol=2, bbox_to_anchor=(0.0, 1.13), fontsize=13.5)
-    _style_ax(ax, ymax=1.16)
+    _style_ax(ax, ymax=1.18)
     fig.tight_layout()
     fig.savefig(OUT / "flat_vs_hier.pdf", bbox_inches="tight")
+    fig.savefig(ROOT / "poster/drop_in_pngs/fig_ablation.png", dpi=300, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -142,17 +140,18 @@ def make_q1_id_ood(e1: dict, e2: dict) -> None:
     r2 = [e2["planners"][p]["success_rate"] for p in planners]
 
     fig, ax = plt.subplots(figsize=(10.2, 4.4))
-    b1 = ax.bar(x - w / 2, r1, w, label="E1: In-Distribution (2–3 rooms)", color=NAVY, zorder=3)
-    b2 = ax.bar(x + w / 2, r2, w, label="E2: Unseen OOD (4–5 rooms + 2-box)", color=CRIMSON, zorder=3)
-    _labels(ax, b1, hi_idx=5, fs=11.2)
-    _labels(ax, b2, hi_idx=5, fs=11.2)
+    b1 = ax.bar(x - w / 2, r1, w, label=f"E1: In-Distribution (2–3 rooms, n={e1['n']})", color=NAVY, zorder=3)
+    b2 = ax.bar(x + w / 2, r2, w, label=f"E2: Unseen OOD (4–5 rooms + 2-box, n={e2['n']})", color=CRIMSON, zorder=3)
+    _labels(ax, b1, hi_idx=5, fs=11.0)
+    _labels(ax, b2, hi_idx=5, fs=11.0)
 
     ax.set_xticks(x, xlabels, fontsize=12.5, fontweight="bold")
     ax.set_ylabel("MuJoCo Success", fontsize=14, fontweight="bold", labelpad=8)
-    ax.legend(frameon=False, loc="upper left", ncol=2, bbox_to_anchor=(0.0, 1.13), fontsize=13.0)
-    _style_ax(ax, ymax=0.88)
+    ax.legend(frameon=False, loc="upper left", ncol=2, bbox_to_anchor=(0.0, 1.13), fontsize=12.5)
+    _style_ax(ax, ymax=1.12)
     fig.tight_layout()
     fig.savefig(OUT / "q1_id_ood.pdf", bbox_inches="tight")
+    fig.savefig(ROOT / "poster/drop_in_pngs/fig_q1_id_ood.png", dpi=300, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -167,8 +166,8 @@ def make_q2_shift(e3: dict) -> None:
     vB = [rB["planners"][p]["success_rate"] for p in planners]
 
     fig, ax = plt.subplots(figsize=(10.2, 4.4))
-    b1 = ax.bar(x - w / 2, vA, w, label="Config A: Lifter (7.0 kg grasp, 30 N push)", color=NAVY, zorder=3)
-    b2 = ax.bar(x + w / 2, vB, w, label="Config B: Pusher (3.5 kg grasp, 48 N push)", color=SLATE_MID, zorder=3)
+    b1 = ax.bar(x - w / 2, vA, w, label=f"Config A: Lifter (7.0 kg grasp, 30 N push, n={rA['n']})", color=NAVY, zorder=3)
+    b2 = ax.bar(x + w / 2, vB, w, label=f"Config B: Pusher (3.5 kg grasp, 48 N push, n={rB['n']})", color=SLATE_MID, zorder=3)
     b2[4].set_color(CRIMSON)
     b2[6].set_color(CRIMSON)
     _labels(ax, b1, fs=10.5)
@@ -176,24 +175,26 @@ def make_q2_shift(e3: dict) -> None:
 
     ax.set_xticks(x, xlabels, fontsize=11.8, fontweight="bold")
     ax.set_ylabel("MuJoCo Success", fontsize=14, fontweight="bold", labelpad=8)
-    ax.legend(frameon=False, loc="upper left", ncol=1, bbox_to_anchor=(0.0, 1.23), fontsize=12.8)
-    _style_ax(ax, ymax=0.80)
+    ax.legend(frameon=False, loc="upper left", ncol=1, bbox_to_anchor=(0.0, 1.23), fontsize=12.5)
+    _style_ax(ax, ymax=1.10)
     fig.tight_layout()
     fig.savefig(OUT / "q2_shift.pdf", bbox_inches="tight")
+    fig.savefig(ROOT / "poster/drop_in_pngs/fig_q2_shift.png", dpi=300, bbox_inches="tight")
     plt.close(fig)
 
 
 def main() -> None:
+    (ROOT / "poster/drop_in_pngs").mkdir(parents=True, exist_ok=True)
     crop_3d_assets()
-    e1_v2 = json.loads((ROOT / "results/e1_v2/metrics.json").read_text())
-    e2_v2 = json.loads((ROOT / "results/e2_v2/metrics.json").read_text())
-    e3_v2 = json.loads((ROOT / "results/e3_v2/shift.json").read_text())
-    e1_v1 = json.loads((ROOT / "results/e1_hier/metrics.json").read_text())
+    e1 = json.loads((ROOT / "results/e1_mlx/metrics.json").read_text())
+    e2 = json.loads((ROOT / "results/e2_mlx/metrics.json").read_text())
+    e3 = json.loads((ROOT / "results/e3_mlx/shift.json").read_text())
+    e1_flat = json.loads((ROOT / "results/e1_flat_mlx/metrics.json").read_text())
 
-    make_flat_vs_hier(e1_v2, e1_v1)
-    make_q1_id_ood(e1_v2, e2_v2)
-    make_q2_shift(e3_v2)
-    print("Generated cohesive 2-color editorial figures + cropped 3D renders in", OUT)
+    make_flat_vs_hier(e1, e1_flat)
+    make_q1_id_ood(e1, e2)
+    make_q2_shift(e3)
+    print("Generated cohesive 2-color editorial figures + 300-DPI PNGs in", OUT)
 
 
 if __name__ == "__main__":

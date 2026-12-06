@@ -5,15 +5,12 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 echo "=== 1. Generate compact MuJoCo-verified Hierarchical CoT datasets (~2.5 min CPU) ==="
-python -c "
-from pathlib import Path
-from scripts.run_mac_suite import generate_hier_dataset
-from sim.config import load_robot_config
-if not Path('data/out/hier_train_A.sft.jsonl').exists():
-    generate_hier_dataset(260, load_robot_config('configs/robot_default.json'), Path('data/out/hier_train_A'), tag='A')
-if not Path('data/out/hier_train_B.sft.jsonl').exists():
-    generate_hier_dataset(320, load_robot_config('configs/robot_tight.json'), Path('data/out/hier_train_B'), tag='B')
-"
+if [ ! -f data/out/hier_train_A.sft.jsonl ]; then
+  python scripts/generate_data.py --mode hierarchical --split train --n 260 --robot-config configs/robot_default.json --out data/out/hier_train_A.labeled.jsonl
+fi
+if [ ! -f data/out/hier_train_B.sft.jsonl ]; then
+  python scripts/generate_data.py --mode hierarchical --split train --n 260 --robot-config configs/robot_tight.json --out data/out/hier_train_B.labeled.jsonl
+fi
 
 echo "=== 2. Stage-1 SFT (prompt-masked bf16 LoRA, ~2 min) ==="
 python train/sft_qlora.py --config configs/sft_3090_hier_A.json

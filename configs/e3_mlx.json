@@ -1,17 +1,21 @@
 {
   "name": "E3-MLX",
   "split": "test_id",
-  "n": 32,
+  "n": 48,
+  "planner_mode": "hierarchical",
   "planners": [
     "naive",
     "oracle",
     "llm",
     "tuned_A",
-    "tuned_B"
+    "tuned_A_repair",
+    "tuned_B",
+    "tuned_B_repair"
   ],
   "llm_provider": "mlx",
   "tuned_provider": "mlx",
   "model": "mlx-community/Qwen2.5-3B-Instruct-4bit",
+  "max_tokens": 260,
   "adapters": {
     "tuned_A": "runs/mlx_sft_A",
     "tuned_B": "runs/mlx_sft_B"

@@ -71,6 +71,8 @@ class RolloutResult:
             hint = "\nHint: clear the blocking box to an off-path parking spot first."
         elif self.failure_reason in ("wall_collision", "doorway_collision", "arm_collision"):
             hint = "\nHint: try switching grasp <-> push or choosing a different off-path parking spot."
+        elif self.failure_reason == "goal_not_reached":
+            hint = "\nHint: one or more goal atoms were left unsatisfied. Output a skill for EVERY box and robot goal listed in Goal."
         return (
             f"Failure type: {self.failure_reason}\n"
             f"Failed step: {self.failed_step}{act_str}\n"

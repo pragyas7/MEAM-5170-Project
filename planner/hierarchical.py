@@ -48,7 +48,8 @@ Allowed skills (one per line inside <plan>...</plan>, lowercase):
 - (go-to <target_wp>)                             drive robot (arm stowed) to <target_wp>
 
 Important:
-- Blocked doorways cannot be crossed until the blocking box is moved to a clear off-path waypoint (not the goal waypoint).
+- Blocked doorways cannot be crossed until the blocking box is moved to a clear off-path leaf parking spot (not the goal waypoint).
+- If Goal has multiple parts joined by AND (e.g., two boxes, or a box AND robot return), you MUST include a skill for EVERY goal atom in sequence.
 - Exact robot push force, gripper payload mass, and doorway widths are hidden physical limits enforced by MuJoCo.
 - Output ONLY <reasoning>...</reasoning> followed by <plan>...</plan>."""
 
@@ -115,16 +116,26 @@ def render_compact_scene(layout: Layout) -> str:
         nt_str = "none"
 
     goal_wps = {a.waypoint for a in layout.goal.atoms}
-    spots = [
+    adj = _build_adj(layout)
+    leaf_spots = [
         f"{w.name} ({w.kind}, in {w.room})"
         for w in layout.waypoints
-        if w.kind in ("spot", "zone", "room-center") and w.name not in goal_wps
+        if w.kind in ("spot", "zone") and w.name not in goal_wps and len(adj[w.name]) <= 1
     ]
+    other_spots = [
+        f"{w.name} ({w.kind}, in {w.room})"
+        for w in layout.waypoints
+        if w.kind in ("spot", "zone", "room-center")
+        and w.name not in goal_wps
+        and not (w.kind in ("spot", "zone") and len(adj[w.name]) <= 1)
+    ]
+    all_spots = (leaf_spots + other_spots)[:10]
     lines = [
         "Scene:",
         f"Rooms: {', '.join(layout.room_names())}. Doorways: {'; '.join(door_parts)}.",
         f"No-turn waypoints: {nt_str}.",
-        f"Off-path waypoints: {', '.join(spots[:10])}.",
+        f"Off-path parking spots (leaf): {', '.join(leaf_spots) if leaf_spots else 'none'}.",
+        f"Other waypoints: {', '.join(other_spots[:8]) if other_spots else ', '.join(all_spots)}.",
         "Boxes:",
     ]
     for b, o in zip(layout.state.boxes, sym.objects):
@@ -166,19 +177,25 @@ def build_hier_messages(
 
 def parse_macro_response(text: str) -> dict:
     reasoning = re.findall(r"<reasoning>(.*?)</reasoning>", text, re.S | re.I)
-    blocks = re.findall(r"<plan>(.*?)</plan>", text, re.S | re.I)
+    # Match innermost <plan>...</plan> blocks so stray <plan> mentions in reasoning never poison parsing
+    blocks = re.findall(r"<plan>((?:(?!</?plan>).)*)</plan>", text, re.S | re.I)
     if not blocks:
-        # Fallback: accept unclosed <plan> block up to end of string
-        m_open = re.search(r"<plan>(.*)$", text, re.S | re.I)
-        if m_open:
-            blocks = [m_open.group(1)]
+        # Fallback: take content after the LAST <plan> tag up to end of string (or </plan>)
+        low = text.lower()
+        idx = low.rfind("<plan>")
+        if idx != -1:
+            tail = text[idx + len("<plan>") :]
+            end_idx = tail.lower().find("</plan>")
+            blocks = [tail[:end_idx] if end_idx != -1 else tail]
     plan: list[list[str]] = []
     errors: list[str] = []
     if not blocks:
         return {"reasoning": reasoning[-1].strip() if reasoning else "", "plan": [], "parse_errors": ["no <plan> block"]}
     for raw in blocks[-1].splitlines():
+        if raw.strip().startswith("```"):
+            continue
         line = re.sub(r"^\s*(?:\d+[.)]|[-*])\s*", "", raw.split(";")[0]).strip().strip("`").lower()
-        if not line or line.startswith("```"):
+        if not line or line in ("<plan>", "</plan>", "<reasoning>", "</reasoning>"):
             continue
         m = _MACRO_RE.match(line)
         if not m:
@@ -289,17 +306,28 @@ def compile_macro_plan(layout: Layout, macro_plan: list[list[str]]) -> tuple[lis
             dst = args[0]
             if dst not in wp_names:
                 return None, f"Step {idx}: unknown waypoint {dst}"
-            # Intentionally allow compiling through a blocker if the LLM forgot to clear it,
-            # so MuJoCo exposes the real `box_collision`!
+            # Avoid boxes that are already resting off-path or placed at goals; fall back to
+            # ignoring boxes if a doorway blocker wasn't cleared so MuJoCo exposes `box_collision`.
+            occupied = {state.obj_at[k] for k in box_map if state.obj_at[k] != dst}
             res = _move_robot_only(
                 adj,
                 state,
                 dst,
                 no_turn=no_turn,
                 no_turn_arm=no_turn_arm,
-                blocked_wps=set(),
+                blocked_wps=occupied,
                 respect_arm_turn=True,
             )
+            if res is None:
+                res = _move_robot_only(
+                    adj,
+                    state,
+                    dst,
+                    no_turn=no_turn,
+                    no_turn_arm=no_turn_arm,
+                    blocked_wps=set(),
+                    respect_arm_turn=True,
+                )
             if res is None:
                 return None, f"Step {idx}: cannot compile (go-to {dst})"
             acts, state = res
@@ -424,6 +452,8 @@ def repair_plan_to_cot(
         lines.append("2. A blocking box obstructed the path; clear the blocker to an off-path parking spot first.")
     elif failure_reason in ("wall_collision", "doorway_collision", "infeasible_dynamics", "arm_collision"):
         lines.append("2. Trajectory collided with geometry; switch manipulation mode or choose a safer off-path parking spot.")
+    elif failure_reason == "goal_not_reached":
+        lines.append("2. Previous plan left a goal atom unsatisfied; output skills covering EVERY goal atom in Goal.")
     else:
         lines.append("2. Revise the skill sequence to satisfy all geometric and physical constraints.")
     step = 3
@@ -492,13 +522,24 @@ def run_hier_llm(
 ) -> RolloutResult:
     """Run 1-shot or K-round MuJoCo-feedback hierarchical CoT LLM planning."""
     history: list[dict] = []
+    seen_plans: set[str] = set()
     t0 = time.perf_counter()
     total_sim_calls = 0
     last_res: RolloutResult | None = None
+    best_valid: RolloutResult | None = None
+    repeat_count = 0
 
     for attempt in range(1, max(1, K) + 1):
         system, msgs = build_hier_messages(layout, history=history if history else None, fewshot=fewshot)
-        raw, _ = client.complete(system, msgs)
+        # If greedy decoding repeated a failed plan on the previous round, nudge temperature
+        # so the model explores an alternative skill/parking spot rather than looping identically.
+        if repeat_count > 0:
+            try:
+                raw, _ = client.complete(system, msgs, temperature=0.35)
+            except TypeError:
+                raw, _ = client.complete(system, msgs)
+        else:
+            raw, _ = client.complete(system, msgs)
         parsed = parse_macro_response(raw)
         if parsed["parse_errors"] or not parsed["plan"]:
             err_msg = "; ".join(parsed["parse_errors"]) if parsed["parse_errors"] else "empty <plan>"
@@ -518,6 +559,12 @@ def run_hier_llm(
             history.append({"response": raw, "feedback": last_res.message})
             continue
 
+        plan_key = "\n".join(" ".join(s) for s in parsed["plan"])
+        repeated = plan_key in seen_plans
+        seen_plans.add(plan_key)
+        if repeated:
+            repeat_count += 1
+
         res = verify_macro_plan(layout, parsed["plan"], sim_cfg)
         total_sim_calls += res.sim_calls
         res.attempts = attempt
@@ -525,10 +572,20 @@ def run_hier_llm(
         res.wall_time = time.perf_counter() - t0
         res.raw_response = raw
         last_res = res
+        if res.pddl_valid and best_valid is None:
+            best_valid = res
         if res.success:
             return res
-        history.append({"response": raw, "feedback": res.feedback_text()})
 
-    assert last_res is not None
-    last_res.wall_time = time.perf_counter() - t0
-    return last_res
+        macro_txt = "\n".join("(" + " ".join(s) + ")" for s in parsed["plan"])
+        fb = f"Failed macro plan:\n{macro_txt}\n{res.feedback_text()}"
+        if repeated:
+            fb += "\nWARNING: You repeated the exact same failed plan. Change the manipulation mode (grasp-move <-> push-move) or choose a different leaf parking waypoint."
+        history.append({"response": raw, "feedback": fb})
+
+    out = best_valid or last_res
+    assert out is not None
+    out.attempts = max(1, K)
+    out.sim_calls = total_sim_calls
+    out.wall_time = time.perf_counter() - t0
+    return out
