@@ -68,6 +68,7 @@ def run_one(
     reveal_narrow: bool = False,
     planner_mode: str = "hierarchical",
     tuned_fewshot: bool = True,
+    seed_attempt: RolloutResult | None = None,
 ) -> RolloutResult:
     sim_cfg = sim_cfg or SimConfig()
     t0 = time.perf_counter()
@@ -84,7 +85,7 @@ def run_one(
         first: RolloutResult | None = None
         total_calls = 0
         if planner_mode == "hierarchical":
-            cands = [(tag, mp) for tag, mp in candidate_macro_plans(layout) if not tag.startswith("naive_noclear")]
+            cands = [(tag, mp) for tag, mp in candidate_macro_plans(layout) if not tag.startswith("naive_")]
             for idx, (_, mp) in enumerate(cands):
                 r = verify_macro_plan(layout, mp, sim_cfg)
                 total_calls += r.sim_calls
@@ -132,7 +133,7 @@ def run_one(
 
     if planner == "llm_repair":
         if planner_mode == "hierarchical":
-            return run_hier_llm(client, layout, K=K, fewshot=True, sim_cfg=sim_cfg)
+            return run_hier_llm(client, layout, K=K, fewshot=True, sim_cfg=sim_cfg, seed_attempt=seed_attempt)
         return run_llm_with_repair(
             client,
             layout,
@@ -146,7 +147,7 @@ def run_one(
     if planner.startswith("tuned"):
         rounds = K if planner.endswith("_repair") else 1
         if planner_mode == "hierarchical":
-            return run_hier_llm(client, layout, K=rounds, fewshot=tuned_fewshot, sim_cfg=sim_cfg)
+            return run_hier_llm(client, layout, K=rounds, fewshot=tuned_fewshot, sim_cfg=sim_cfg, seed_attempt=seed_attempt)
         return run_llm_with_repair(
             client,
             layout,
@@ -197,6 +198,7 @@ def _run_split(
             llm_err = str(exc)
 
     by_planner: dict[str, list[dict]] = {}
+    k1_cache: dict[tuple[str, str | None], list[RolloutResult]] = {}
     skipped: list[dict] = []
     active_adapter_path: str | None = None
     active_adapter_client = None
@@ -204,6 +206,7 @@ def _run_split(
     try:
         for name in planners:
             client = None
+            adapter: str | None = None
             if name.startswith("llm"):
                 if base_client is None:
                     skipped.append({"planner": name, "reason": llm_err})
@@ -236,9 +239,25 @@ def _run_split(
                         continue
                 client = active_adapter_client
 
+            seed_list = None
+            if temperature == 0.0 and planner_mode == "hierarchical" and name.endswith("_repair"):
+                seed_list = k1_cache.get((name[: -len("_repair")], adapter))
+
             records: list[dict] = []
+            raw_results: list[RolloutResult] = []
             for idx, lay in enumerate(layouts):
-                res = run_one(lay, name, sim_cfg, K=K, client=client, planner_mode=planner_mode, tuned_fewshot=tuned_fewshot)
+                seed_res = seed_list[idx] if seed_list is not None else None
+                res = run_one(
+                    lay,
+                    name,
+                    sim_cfg,
+                    K=K,
+                    client=client,
+                    planner_mode=planner_mode,
+                    tuned_fewshot=tuned_fewshot,
+                    seed_attempt=seed_res,
+                )
+                raw_results.append(res)
                 row = res.to_dict()
                 row["index"] = idx
                 row["id"] = lay.id
@@ -252,6 +271,8 @@ def _run_split(
                     f"reason={res.failure_reason} cost={res.total_cost:.1f}",
                     flush=True,
                 )
+            if temperature == 0.0 and planner_mode == "hierarchical" and not name.endswith("_repair"):
+                k1_cache[(name, adapter)] = raw_results
             by_planner[name] = records
     finally:
         _release_client(active_adapter_client)
@@ -289,7 +310,7 @@ def run_experiment(spec: dict) -> dict:
     if "robot_configs" in spec:
         return _run_shift(spec)
     robot = load_robot_config(spec.get("robot_config"))
-    layouts = load_split(spec["split"], int(spec["n"]), robot=robot)
+    layouts = load_split(spec["split"], int(spec["n"]), robot=robot, seed=spec.get("seed"))
     return _run_split(spec, layouts, robot, tag=spec.get("name", "exp"))
 
 
@@ -300,7 +321,7 @@ def _run_shift(spec: dict) -> dict:
     # Generate base layouts once under the first robot config, then apply `with_robot()` for every config!
     cfg_items = list(spec["robot_configs"].items())
     first_robot = load_robot_config(cfg_items[0][1])
-    base_layouts = load_split(spec["split"], int(spec["n"]), robot=first_robot)
+    base_layouts = load_split(spec["split"], int(spec["n"]), robot=first_robot, seed=spec.get("seed"))
 
     out = {"name": spec.get("name", "E3"), "runs": []}
     for cfg_name, cfg_path in cfg_items:

@@ -36,7 +36,7 @@ for name, split, n in [('E1-3090-DPO', 'test_id', 32), ('E2-3090-DPO', 'test_ood
         client = HuggingFaceClient('Qwen/Qwen2.5-3B-Instruct', adapter_path=apath, max_tokens=240, temperature=0.0, load_in_4bit=False)
         recs = []
         for i, lay in enumerate(lays):
-            r = run_hier_llm(client, lay, K=1, fewshot=False)
+            r = run_hier_llm(client, lay, K=1, fewshot=True)
             row = r.to_dict(); row.update({'index': i, 'id': lay.id, 'family': lay.family})
             recs.append(row)
             print(f'[{name}] {pname:15s} {i+1:2d}/{n} ok={r.success} pddl={r.pddl_valid} reason={r.failure_reason}', flush=True)

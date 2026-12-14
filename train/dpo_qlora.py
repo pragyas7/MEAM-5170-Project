@@ -13,8 +13,11 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import os
 import random
 from pathlib import Path
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 
 def _load_rows(path: Path) -> list[dict]:
@@ -27,6 +30,23 @@ def _load_rows(path: Path) -> list[dict]:
     if not rows:
         raise SystemExit(f"Empty DPO dataset: {path}")
     return rows
+
+
+def _split_by_layout_id(rows: list[dict], *, val_frac: float = 0.10, seed: int = 0) -> tuple[list[dict], list[dict]]:
+    rng = random.Random(seed)
+    if all("id" in r for r in rows) and len({r["id"] for r in rows}) >= 10:
+        ids = sorted({r["id"] for r in rows})
+        rng.shuffle(ids)
+        n_val = max(4, int(round(len(ids) * val_frac)))
+        val_ids = set(ids[:n_val])
+        train_rows = [r for r in rows if r["id"] not in val_ids]
+        val_rows = [r for r in rows if r["id"] in val_ids]
+        rng.shuffle(train_rows)
+        return train_rows, val_rows
+    shuffled = list(rows)
+    rng.shuffle(shuffled)
+    n_val = max(4, int(round(len(shuffled) * val_frac)))
+    return shuffled[n_val:], shuffled[:n_val]
 
 
 def _resolve_4bit(cfg_val, torch_mod) -> bool:
@@ -146,12 +166,12 @@ def main() -> None:
             task_type="CAUSAL_LM",
         )
 
-    # Render prompt/chosen/rejected strings via tokenizer chat template for maximum TRL version compatibility
-    rng = random.Random(int(cfg.get("seed", 0)))
-    shuffled = list(rows)
-    rng.shuffle(shuffled)
-    n_val = max(4, int(round(len(shuffled) * float(cfg.get("val_frac", 0.10)))))
-    val_rows, train_rows = shuffled[:n_val], shuffled[n_val:]
+    # Render prompt/chosen/rejected strings via tokenizer chat template, splitting by layout id
+    train_rows, val_rows = _split_by_layout_id(
+        rows,
+        val_frac=float(cfg.get("val_frac", 0.10)),
+        seed=int(cfg.get("seed", 0)),
+    )
 
     def _to_dataset(split_rows: list[dict]) -> Dataset:
         formatted = []
@@ -181,6 +201,11 @@ def main() -> None:
         "save_steps": eval_steps,
         "eval_steps": eval_steps,
         "save_total_limit": 2,
+        "load_best_model_at_end": True,
+        "metric_for_best_model": "eval_loss",
+        "greater_is_better": False,
+        "weight_decay": float(cfg.get("weight_decay", 0.01)),
+        "max_grad_norm": float(cfg.get("max_grad_norm", 1.0)),
         "bf16": use_bf16,
         "fp16": not use_bf16,
         "optim": "paged_adamw_8bit" if quant_cfg else "adamw_torch",
@@ -195,6 +220,12 @@ def main() -> None:
         dpo_kwargs["eval_strategy"] = "steps"
     elif "evaluation_strategy" in dpo_params:
         dpo_kwargs["evaluation_strategy"] = "steps"
+    if cfg.get("rpo_alpha") is not None and "rpo_alpha" in dpo_params:
+        dpo_kwargs["rpo_alpha"] = float(cfg["rpo_alpha"])
+    if "use_logits_to_keep" in dpo_params:
+        dpo_kwargs["use_logits_to_keep"] = bool(cfg.get("use_logits_to_keep", True))
+    if "precompute_ref_log_probs" in dpo_params:
+        dpo_kwargs["precompute_ref_log_probs"] = bool(cfg.get("precompute_ref_log_probs", False))
     if dual_adapter:
         dpo_kwargs["model_adapter_name"] = "default"
         dpo_kwargs["ref_adapter_name"] = "reference"
@@ -218,7 +249,15 @@ def main() -> None:
     trainer = DPOTrainer(**_filter_kwargs(DPOTrainer.__init__, trainer_kwargs))
     trainer.train()
 
-    eval_metrics = trainer.evaluate()
+    best_ckpt = getattr(trainer.state, "best_model_checkpoint", None)
+    eval_metrics = None
+    if best_ckpt and Path(best_ckpt).name == f"checkpoint-{max_steps}":
+        for entry in reversed(trainer.state.log_history):
+            if "eval_loss" in entry:
+                eval_metrics = {k: v for k, v in entry.items() if k.startswith("eval_") or k == "epoch"}
+                break
+    if eval_metrics is None:
+        eval_metrics = trainer.evaluate()
     out = Path(cfg["output_dir"])
     out.mkdir(parents=True, exist_ok=True)
     # Remove the frozen reference adapter before saving so `out/` contains a standard top-level LoRA adapter
@@ -239,6 +278,8 @@ def main() -> None:
                 "train_pairs": len(train_rows),
                 "val_pairs": len(val_rows),
                 "max_steps": max_steps,
+                "best_metric": getattr(trainer.state, "best_metric", None),
+                "best_model_checkpoint": getattr(trainer.state, "best_model_checkpoint", None),
                 "final_eval": eval_metrics,
             },
             indent=2,

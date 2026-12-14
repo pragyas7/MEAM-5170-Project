@@ -23,7 +23,7 @@ from env.pddl import SymbolicProblem, layout_to_symbolic
 from planner.validator import PDDLState, initial_state, validate_plan
 
 HEADINGS = ("north", "east", "south", "west")
-Mode = Literal["grasp", "push", "auto"]
+Mode = Literal["grasp", "push", "grasp-gentle", "push-gentle", "auto"]
 
 
 def _build_adj(layout: Layout) -> dict[str, list[tuple[str, str, float, float]]]:
@@ -43,12 +43,14 @@ def _move_robot_only(
     no_turn: set[str],
     no_turn_arm: set[str],
     blocked_wps: set[str],
+    blocked_edges: set[tuple[str, str]] | None = None,
     respect_arm_turn: bool = True,
     target_heading: str | None = None,
     end_arm: str | None = None,
     forward_into_target: bool = False,
 ) -> tuple[list[list[str]], PDDLState] | None:
     """Exact Dijkstra for moving the robot (not holding anything) to `target_wp`."""
+    blocked_edges = blocked_edges or set()
     start = (state.robot_at, state.facing, state.arm_at)
     pq: list[tuple[float, int, tuple[str, str, str]]] = [(0.0, 0, start)]
     best: dict[tuple[str, str, str], float] = {start: 0.0}
@@ -103,6 +105,8 @@ def _move_robot_only(
         # 3. Drive forward / backward (prefer traveling with arm stowed until arrival)
         opp = OPPOSITE[h]
         for nb, eh, elen, _ in adj[wp]:
+            if (wp, nb) in blocked_edges:
+                continue
             if nb in blocked_wps and nb != target_wp:
                 continue
             if eh == h:
@@ -141,11 +145,14 @@ def _transport_box_grasp(
     no_turn: set[str],
     no_turn_arm: set[str],
     blocked_wps: set[str],
+    blocked_edges: set[tuple[str, str]] | None = None,
     respect_arm_turn: bool,
     respect_door_width: bool,
     margin: float,
+    gentle: bool = False,
 ) -> tuple[list[list[str]], PDDLState] | None:
     """Grasp `box` at its current waypoint, drive/pull to `target_wp`, then release."""
+    blocked_edges = blocked_edges or set()
     src = state.obj_at[box.name]
     if src == target_wp:
         return [], state.copy()
@@ -165,6 +172,7 @@ def _transport_box_grasp(
             no_turn=no_turn,
             no_turn_arm=no_turn_arm,
             blocked_wps=blocked_wps - {src},
+            blocked_edges=blocked_edges,
             respect_arm_turn=respect_arm_turn,
             target_heading=start_h,
             end_arm="extended-low",
@@ -177,10 +185,13 @@ def _transport_box_grasp(
         if not mid.hand_open:
             setup.append(["open-hand"])
             mid.hand_open = True
+            mid.gentle_carry = False
             mid.holding.clear()
-        setup.append(["grasp", box.name, src])
+        grasp_op = "grasp-gentle" if gentle else "grasp"
+        setup.append([grasp_op, box.name, src])
         mid.holding.add(box.name)
         mid.hand_open = False
+        mid.gentle_carry = gentle
 
         # Dijkstra while holding box (arm must stay extended-low!)
         start = (src, start_h)
@@ -208,6 +219,7 @@ def _transport_box_grasp(
                 end.facing = h
                 end.obj_at[box.name] = target_wp
                 end.hand_open = True
+                end.gentle_carry = False
                 end.holding.clear()
                 full = setup + carry
                 total_cost = len(setup) + cost + 1.0
@@ -234,6 +246,8 @@ def _transport_box_grasp(
 
             opp = OPPOSITE[h]
             for nb, eh, elen, min_w in adj[wp]:
+                if (wp, nb) in blocked_edges:
+                    continue
                 if nb in blocked_wps and nb != target_wp:
                     continue
                 if respect_door_width and min_w < _box_width_for_heading(box, eh) + 2.0 * margin:
@@ -247,9 +261,9 @@ def _transport_box_grasp(
                         heapq.heappush(pq, (nc, counter, nxt_state))
                         counter += 1
                 elif eh == opp:
-                    # Never back into a dead-end alcove while carrying a box ahead of the base
-                    # (the base would have to enter past the alcove center into the back wall).
-                    if nb == target_wp and len(adj[nb]) <= 1 and nb.startswith("a"):
+                    # Never back into a dead-end leaf waypoint while carrying a box ahead of the base
+                    # (the base would have to enter past the leaf waypoint into the wall behind it).
+                    if nb == target_wp and len(adj[nb]) <= 1:
                         continue
                     nxt_state = (nb, h)
                     nc = cost + elen + 0.7
@@ -273,11 +287,14 @@ def _transport_box_push(
     no_turn: set[str],
     no_turn_arm: set[str],
     blocked_wps: set[str],
+    blocked_edges: set[tuple[str, str]] | None = None,
     respect_arm_turn: bool,
     respect_door_width: bool,
     margin: float,
+    gentle: bool = False,
 ) -> tuple[list[list[str]], PDDLState] | None:
     """Push `box` from its current waypoint to `target_wp` (stowing arm before turns if needed)."""
+    blocked_edges = blocked_edges or set()
     src = state.obj_at[box.name]
     if src == target_wp:
         return [], state.copy()
@@ -293,6 +310,7 @@ def _transport_box_push(
             no_turn=no_turn,
             no_turn_arm=no_turn_arm,
             blocked_wps=blocked_wps - {src},
+            blocked_edges=blocked_edges,
             respect_arm_turn=respect_arm_turn,
             target_heading=start_h,
             end_arm="extended-low",
@@ -366,8 +384,11 @@ def _transport_box_push(
 
             # Push forward along heading (requires arm extended-low)
             if arm == "extended-low":
+                push_op = "push-gentle" if gentle else "push"
                 for nb, eh, elen, min_w in adj[wp]:
                     if eh != h:
+                        continue
+                    if (wp, nb) in blocked_edges:
                         continue
                     if nb in blocked_wps and nb != target_wp:
                         continue
@@ -377,7 +398,7 @@ def _transport_box_push(
                     nc = cost + elen + 0.6
                     if nc < best.get(nxt_state, float("inf")):
                         best[nxt_state] = nc
-                        parent[nxt_state] = (cur, ["push", box.name, wp, nb, h])
+                        parent[nxt_state] = (cur, [push_op, box.name, wp, nb, h])
                         heapq.heappush(pq, (nc, counter, nxt_state))
                         counter += 1
 
@@ -386,18 +407,68 @@ def _transport_box_push(
     return best_total[1], best_total[2]
 
 
-def _choose_box_mode(layout: Layout, box: BoxState, mode: Mode) -> Literal["grasp", "push"]:
-    if mode in ("grasp", "push"):
+def _surface_between(layout: Layout, wp_a: str, wp_b: str | None) -> set[str]:
+    if wp_b is None or wp_a == wp_b:
+        fr = layout.waypoint_surface(wp_a)
+        return {fr.surface} if fr else set()
+    from collections import deque
+
+    adj = layout.wp_adjacency()
+    prev: dict[str, str | None] = {wp_a: None}
+    q = deque([wp_a])
+    while q:
+        u = q.popleft()
+        if u == wp_b:
+            break
+        for nb in adj.get(u, []):
+            if nb not in prev:
+                prev[nb] = u
+                q.append(nb)
+    path: list[str] = []
+    if wp_b in prev:
+        cur: str | None = wp_b
+        while cur is not None:
+            path.append(cur)
+            cur = prev[cur]
+        path.reverse()
+    else:
+        path = [wp_a, wp_b]
+
+    out: set[str] = set()
+    for u, v in zip(path, path[1:]):
+        wu, wv = layout.waypoint(u), layout.waypoint(v)
+        for i in range(9):
+            t = i / 8.0
+            fr = layout.surface_at(wu.x + t * (wv.x - wu.x), wu.y + t * (wv.y - wu.y))
+            if fr is not None:
+                out.add(fr.surface)
+    return out
+
+
+def _choose_box_mode(
+    layout: Layout,
+    box: BoxState,
+    mode: Mode,
+    *,
+    src: str | None = None,
+    dst: str | None = None,
+    respect_fragile: bool = True,
+    respect_surfaces: bool = True,
+) -> str:
+    if mode in ("grasp", "push", "grasp-gentle", "push-gentle"):
         return mode
-    # Physics-aware automatic selection:
-    # - fragile or slippery boxes prefer grasp (if within gripper payload mass)
-    # - boxes heavier than max_grasp_mass MUST be pushed
-    # - boxes whose sliding friction exceeds max_push_force MUST be grasped
     rb = layout.robot
     req_push = box.mu * box.mass * 9.81
     can_push = req_push <= rb.max_push_force
     can_grasp = box.mass <= rb.max_grasp_mass
-    if (box.fragile or box.mu < 0.35) and can_grasp:
+    surfs = _surface_between(layout, src, dst) if (respect_surfaces and src is not None) else set()
+    if respect_fragile and box.fragile:
+        return "grasp-gentle" if can_grasp else "push-gentle"
+    if "carpet" in surfs and can_grasp:
+        return "grasp"
+    if "ice" in surfs:
+        return "grasp" if can_grasp else "push-gentle"
+    if box.mu < 0.35 and can_grasp:
         return "grasp"
     if not can_grasp and can_push:
         return "push"
@@ -406,11 +477,192 @@ def _choose_box_mode(layout: Layout, box: BoxState, mode: Mode) -> Literal["gras
     return "grasp" if can_grasp else "push"
 
 
+def _transport_mode_fn(m: str):
+    if m == "grasp":
+        return _transport_box_grasp, False
+    if m == "grasp-gentle":
+        return _transport_box_grasp, True
+    if m == "push":
+        return _transport_box_push, False
+    if m == "push-gentle":
+        return _transport_box_push, True
+    raise ValueError(m)
+
+
+def _unlock_and_open_door(
+    layout: Layout,
+    adj: dict[str, list[tuple[str, str, float, float]]],
+    state: PDDLState,
+    door_name: str,
+    *,
+    no_turn: set[str],
+    no_turn_arm: set[str],
+    respect_arm_turn: bool,
+    blocked_wps: set[str],
+) -> tuple[list[list[str]], PDDLState] | None:
+    d = layout.doorway(door_name)
+    if not d.has_door:
+        return [], state.copy()
+    acts: list[list[str]] = []
+    st = state.copy()
+
+    if door_name in st.locked_doors:
+        if not d.button_wp or not d.button_heading:
+            return None
+        mv = _move_robot_only(
+            adj,
+            st,
+            d.button_wp,
+            no_turn=no_turn,
+            no_turn_arm=no_turn_arm,
+            blocked_wps=blocked_wps - {d.button_wp},
+            blocked_edges=st.edge_closed,
+            respect_arm_turn=respect_arm_turn,
+            target_heading=d.button_heading,
+            end_arm="stowed",
+        )
+        if mv is None:
+            return None
+        mv_acts, st = mv
+        acts.extend(mv_acts)
+        if not st.hand_open:
+            acts.append(["open-hand"])
+            st.hand_open = True
+            st.gentle_carry = False
+            st.holding.clear()
+        acts.append(["press-button", door_name, d.button_wp, d.button_heading])
+        st.locked_doors.discard(door_name)
+
+    if door_name in st.closed_doors:
+        ha = "east" if d.axis == "x" else "north"
+        hb = OPPOSITE[ha]
+        best_open: tuple[int, list[list[str]], PDDLState, str, str] | None = None
+        for ap_wp, ap_h in ((f"{door_name}_a", ha), (f"{door_name}_b", hb)):
+            mv = _move_robot_only(
+                adj,
+                st,
+                ap_wp,
+                no_turn=no_turn,
+                no_turn_arm=no_turn_arm,
+                blocked_wps=blocked_wps - {ap_wp},
+                blocked_edges=st.edge_closed,
+                respect_arm_turn=respect_arm_turn,
+                target_heading=ap_h,
+                end_arm="stowed",
+            )
+            if mv is not None:
+                if best_open is None or len(mv[0]) < best_open[0]:
+                    best_open = (len(mv[0]), mv[0], mv[1], ap_wp, ap_h)
+        if best_open is None:
+            return None
+        _, mv_acts, st, ap_wp, ap_h = best_open
+        acts.extend(mv_acts)
+        if not st.hand_open:
+            acts.append(["open-hand"])
+            st.hand_open = True
+            st.gentle_carry = False
+            st.holding.clear()
+        acts.append(["open-door", door_name, ap_wp, ap_h])
+        st.closed_doors.discard(door_name)
+        sym_d_mid = f"{door_name}_m"
+        st.edge_closed = {
+            (u, v) for (u, v) in st.edge_closed if u != sym_d_mid and v != sym_d_mid
+        }
+    return acts, st
+
+
+def _open_needed_doors(
+    layout: Layout,
+    adj: dict[str, list[tuple[str, str, float, float]]],
+    state: PDDLState,
+    target_wps: list[str],
+    *,
+    no_turn: set[str],
+    no_turn_arm: set[str],
+    respect_arm_turn: bool,
+    blocked_wps: set[str],
+) -> tuple[list[list[str]], PDDLState]:
+    """Unlock and push open any closed doors blocking reachability to `target_wps`."""
+    if not state.closed_doors:
+        return [], state.copy()
+    acts: list[list[str]] = []
+    st = state.copy()
+    closed_door_by_mid = {f"{d.name}_m": d.name for d in layout.doorways if d.has_door}
+
+    def _unreachable_targets(cur_st: PDDLState) -> list[str]:
+        from collections import deque
+
+        seen = {cur_st.robot_at}
+        q = deque([cur_st.robot_at])
+        while q:
+            u = q.popleft()
+            for nb, _, _, _ in adj[u]:
+                if (u, nb) in cur_st.edge_closed or nb in seen:
+                    continue
+                if nb in blocked_wps and nb not in target_wps:
+                    continue
+                seen.add(nb)
+                q.append(nb)
+        return [t for t in target_wps if t not in seen]
+
+    for _ in range(len(st.closed_doors) + 1):
+        missing = _unreachable_targets(st)
+        if not missing:
+            break
+        # Find doors along shortest paths to missing waypoints (ignoring edge_closed)
+        opened_any = False
+        candidate_doors: list[str] = []
+        # Prioritize doors whose mid appears on a shortest path to a missing target
+        from collections import deque
+
+        for tgt in missing:
+            prev_map: dict[str, str | None] = {st.robot_at: None}
+            q = deque([st.robot_at])
+            while q:
+                u = q.popleft()
+                if u == tgt:
+                    break
+                for nb, _, _, _ in adj[u]:
+                    if nb not in prev_map:
+                        prev_map[nb] = u
+                        q.append(nb)
+            if tgt in prev_map:
+                cur = tgt
+                while cur is not None:
+                    if cur in closed_door_by_mid and closed_door_by_mid[cur] in st.closed_doors:
+                        dn = closed_door_by_mid[cur]
+                        if dn not in candidate_doors:
+                            candidate_doors.append(dn)
+                    cur = prev_map[cur]
+        for dn in list(st.closed_doors):
+            if dn not in candidate_doors:
+                candidate_doors.append(dn)
+        for dn in candidate_doors:
+            res = _unlock_and_open_door(
+                layout,
+                adj,
+                st,
+                dn,
+                no_turn=no_turn,
+                no_turn_arm=no_turn_arm,
+                respect_arm_turn=respect_arm_turn,
+                blocked_wps=blocked_wps,
+            )
+            if res is not None:
+                d_acts, st = res
+                acts.extend(d_acts)
+                opened_any = True
+                break
+        if not opened_any:
+            break
+    return acts, st
+
+
 def _retreat_after_drop(acts: list[list[str]], state: PDDLState, blocked_wps: set[str]) -> tuple[list[list[str]], PDDLState]:
     """Step back one edge after dropping a box so the robot never drives forward through it."""
     last_drive = None
     for a in reversed(acts):
-        if a[0] in ("drive-forward", "push"):
+        if a[0] in ("drive-forward", "push", "push-gentle"):
             last_drive = a
             break
         if a[0] == "drive-backward":
@@ -428,6 +680,7 @@ def _retreat_after_drop(acts: list[list[str]], state: PDDLState, blocked_wps: se
     if not st.hand_open:
         out.append(["open-hand"])
         st.hand_open = True
+        st.gentle_carry = False
         st.holding.clear()
     if st.arm_at == "extended-low":
         out.append(["move-arm", "extended-low", "stowed"])
@@ -449,6 +702,7 @@ def _clear_blocker(
     no_turn: set[str],
     no_turn_arm: set[str],
     respect_arm_turn: bool,
+    respect_fragile: bool = True,
     mode: Mode,
 ) -> tuple[list[list[str]], PDDLState] | None:
     """Move a doorway-blocking box out of its doorway onto a clear off-path waypoint."""
@@ -472,11 +726,15 @@ def _clear_blocker(
         )
     )
 
-    chosen = _choose_box_mode(layout, blocker, mode)
-    order = [chosen, "push" if chosen == "grasp" else "grasp"] if mode == "auto" else [chosen]
+    chosen = _choose_box_mode(layout, blocker, mode, src=b_wp, respect_fragile=respect_fragile)
+    if mode == "auto":
+        alt = "push" if "grasp" in chosen else ("grasp-gentle" if (respect_fragile and blocker.fragile) else "grasp")
+        order = [chosen, alt]
+    else:
+        order = [chosen]
     for m in order:
+        fn, gentle = _transport_mode_fn(m)
         for dst in candidates[:12]:
-            fn = _transport_box_push if m == "push" else _transport_box_grasp
             res = fn(
                 adj,
                 state,
@@ -485,9 +743,11 @@ def _clear_blocker(
                 no_turn=no_turn,
                 no_turn_arm=no_turn_arm,
                 blocked_wps=set(),
+                blocked_edges=state.edge_closed,
                 respect_arm_turn=respect_arm_turn,
                 respect_door_width=False,  # blocker is already inside the door and sized to fit out
                 margin=layout.robot.margin,
+                gentle=gentle,
             )
             if res is None:
                 continue
@@ -498,6 +758,11 @@ def _clear_blocker(
                 ok = True
                 test_st = nxt_state
                 for rg in robot_goals:
+                    d_acts, test_st = _open_needed_doors(
+                        layout, adj, test_st, [rg.waypoint],
+                        no_turn=no_turn, no_turn_arm=no_turn_arm,
+                        respect_arm_turn=respect_arm_turn, blocked_wps=occupied,
+                    )
                     chk = _move_robot_only(
                         adj,
                         test_st,
@@ -505,6 +770,7 @@ def _clear_blocker(
                         no_turn=no_turn,
                         no_turn_arm=no_turn_arm,
                         blocked_wps=occupied,
+                        blocked_edges=test_st.edge_closed,
                         respect_arm_turn=respect_arm_turn,
                     )
                     if chk is None:
@@ -530,6 +796,8 @@ def _solve_box_sequence(
     respect_arm_turn: bool,
     respect_blockers: bool,
     respect_door_width: bool,
+    respect_fragile: bool = True,
+    respect_surfaces: bool = True,
 ) -> list[list[str]] | None:
     state = init_state.copy()
     plan: list[list[str]] = []
@@ -538,11 +806,36 @@ def _solve_box_sequence(
         assert atom.object is not None
         box = layout.state.box(atom.object)
         other_boxes = {state.obj_at[b.name] for b in layout.state.boxes if b.name != box.name} if respect_blockers else set()
-        chosen = _choose_box_mode(layout, box, mode)
-        modes_to_try = [chosen, "push" if chosen == "grasp" else "grasp"] if mode == "auto" else [chosen]
+        d_acts, state = _open_needed_doors(
+            layout,
+            adj,
+            state,
+            [state.obj_at[box.name], atom.waypoint],
+            no_turn=no_turn,
+            no_turn_arm=no_turn_arm,
+            respect_arm_turn=respect_arm_turn,
+            blocked_wps=other_boxes,
+        )
+        plan.extend(d_acts)
+        chosen = _choose_box_mode(
+            layout,
+            box,
+            mode,
+            src=state.obj_at[box.name],
+            dst=atom.waypoint,
+            respect_fragile=respect_fragile,
+            respect_surfaces=respect_surfaces,
+        )
+        if mode == "auto":
+            alt = "push-gentle" if ("ice" in _surface_between(layout, state.obj_at[box.name], atom.waypoint) and "grasp" in chosen) else (
+                "push" if "grasp" in chosen else ("grasp-gentle" if (respect_fragile and box.fragile) else "grasp")
+            )
+            modes_to_try = [chosen, alt] if alt != chosen else [chosen]
+        else:
+            modes_to_try = [chosen]
         moved = None
         for m in modes_to_try:
-            fn = _transport_box_push if m == "push" else _transport_box_grasp
+            fn, gentle = _transport_mode_fn(m)
             moved = fn(
                 adj,
                 state,
@@ -551,9 +844,11 @@ def _solve_box_sequence(
                 no_turn=no_turn,
                 no_turn_arm=no_turn_arm,
                 blocked_wps=other_boxes,
+                blocked_edges=state.edge_closed,
                 respect_arm_turn=respect_arm_turn,
                 respect_door_width=respect_door_width,
                 margin=layout.robot.margin,
+                gentle=gentle,
             )
             if moved is not None:
                 break
@@ -567,6 +862,17 @@ def _solve_box_sequence(
 
     for atom in robot_goals:
         occupied = {state.obj_at[b.name] for b in layout.state.boxes} if respect_blockers else set()
+        d_acts, state = _open_needed_doors(
+            layout,
+            adj,
+            state,
+            [atom.waypoint],
+            no_turn=no_turn,
+            no_turn_arm=no_turn_arm,
+            respect_arm_turn=respect_arm_turn,
+            blocked_wps=occupied,
+        )
+        plan.extend(d_acts)
         moved = _move_robot_only(
             adj,
             state,
@@ -574,6 +880,7 @@ def _solve_box_sequence(
             no_turn=no_turn,
             no_turn_arm=no_turn_arm,
             blocked_wps=occupied,
+            blocked_edges=state.edge_closed,
             respect_arm_turn=respect_arm_turn,
         )
         if moved is None:
@@ -590,6 +897,8 @@ def solve_symbolic(
     respect_arm_turn: bool = True,
     respect_blockers: bool = True,
     respect_door_width: bool = True,
+    respect_fragile: bool = True,
+    respect_surfaces: bool = True,
 ) -> list[list[str]] | None:
     """Generate a PDDL plan under the chosen physical awareness knobs."""
     problem = layout_to_symbolic(layout)
@@ -608,6 +917,13 @@ def solve_symbolic(
     if respect_blockers:
         for b in layout.state.boxes:
             if b.blocking and b.name not in goal_box_names:
+                b_wp = state.obj_at[b.name]
+                d_acts, state = _open_needed_doors(
+                    layout, adj, state, [b_wp],
+                    no_turn=no_turn, no_turn_arm=no_turn_arm,
+                    respect_arm_turn=respect_arm_turn, blocked_wps=set(),
+                )
+                prefix.extend(d_acts)
                 cleared = _clear_blocker(
                     layout,
                     adj,
@@ -618,6 +934,7 @@ def solve_symbolic(
                     no_turn=no_turn,
                     no_turn_arm=no_turn_arm,
                     respect_arm_turn=respect_arm_turn,
+                    respect_fragile=respect_fragile,
                     mode=mode,
                 )
                 if cleared is not None:
@@ -640,6 +957,8 @@ def solve_symbolic(
             respect_arm_turn=respect_arm_turn,
             respect_blockers=respect_blockers,
             respect_door_width=respect_door_width,
+            respect_fragile=respect_fragile,
+            respect_surfaces=respect_surfaces,
         )
         if tail is not None and (best_tail is None or len(tail) < len(best_tail)):
             best_tail = tail
@@ -654,13 +973,15 @@ def solve_symbolic(
 
 
 def naive_plan(layout: Layout) -> list[list[str]]:
-    """Purely symbolic baseline: ignores blockers, no_turn_arm, narrow doors, and box physics."""
+    """Purely symbolic baseline: ignores blockers, no_turn_arm, narrow doors, fragility, and floor friction."""
     plan = solve_symbolic(
         layout,
         mode="grasp",
         respect_arm_turn=False,
         respect_blockers=False,
         respect_door_width=False,
+        respect_fragile=False,
+        respect_surfaces=False,
     )
     if plan is None:
         plan = solve_symbolic(
@@ -669,6 +990,8 @@ def naive_plan(layout: Layout) -> list[list[str]]:
             respect_arm_turn=False,
             respect_blockers=False,
             respect_door_width=False,
+            respect_fragile=False,
+            respect_surfaces=False,
         )
     return plan or []
 
@@ -676,11 +999,13 @@ def naive_plan(layout: Layout) -> list[list[str]]:
 def candidate_plans(layout: Layout) -> list[tuple[str, list[list[str]]]]:
     """Generate deduplicated candidate PDDL plans covering both physics-aware and naive strategies."""
     specs = [
-        ("auto_full", dict(mode="auto", respect_arm_turn=True, respect_blockers=True, respect_door_width=True)),
+        ("auto_full", dict(mode="auto", respect_arm_turn=True, respect_blockers=True, respect_door_width=True, respect_fragile=True, respect_surfaces=True)),
         ("grasp_safe", dict(mode="grasp", respect_arm_turn=True, respect_blockers=True, respect_door_width=True)),
+        ("grasp_gentle_safe", dict(mode="grasp-gentle", respect_arm_turn=True, respect_blockers=True, respect_door_width=True)),
         ("push_safe", dict(mode="push", respect_arm_turn=True, respect_blockers=True, respect_door_width=True)),
-        ("grasp_naive", dict(mode="grasp", respect_arm_turn=False, respect_blockers=False, respect_door_width=False)),
-        ("push_naive", dict(mode="push", respect_arm_turn=False, respect_blockers=False, respect_door_width=False)),
+        ("push_gentle_safe", dict(mode="push-gentle", respect_arm_turn=True, respect_blockers=True, respect_door_width=True)),
+        ("grasp_naive", dict(mode="grasp", respect_arm_turn=False, respect_blockers=False, respect_door_width=False, respect_fragile=False, respect_surfaces=False)),
+        ("push_naive", dict(mode="push", respect_arm_turn=False, respect_blockers=False, respect_door_width=False, respect_fragile=False, respect_surfaces=False)),
         ("grasp_no_arm_check", dict(mode="grasp", respect_arm_turn=False, respect_blockers=True, respect_door_width=False)),
         ("push_no_arm_check", dict(mode="push", respect_arm_turn=False, respect_blockers=True, respect_door_width=False)),
     ]
@@ -729,12 +1054,12 @@ def _group_plan_phases(plan: list[list[str]]) -> list[str]:
             cnt = j - i
             phases.append(f"drive-backward {start}->{end} (facing={h}, opp={opp}" + (f" x{cnt})" if cnt > 1 else ")"))
             i = j
-        elif op == "push" and len(act) == 5:
+        elif op in ("push", "push-gentle") and len(act) == 5:
             obj, start, end, h = act[1], act[2], act[3], act[4]
             j = i + 1
             while (
                 j < len(plan)
-                and plan[j][0] == "push"
+                and plan[j][0] == op
                 and len(plan[j]) == 5
                 and plan[j][1] == obj
                 and plan[j][4] == h
@@ -743,7 +1068,7 @@ def _group_plan_phases(plan: list[list[str]]) -> list[str]:
                 end = plan[j][3]
                 j += 1
             cnt = j - i
-            phases.append(f"push {obj} {start}->{end} ({h}" + (f" x{cnt})" if cnt > 1 else ")"))
+            phases.append(f"{op} {obj} {start}->{end} ({h}" + (f" x{cnt})" if cnt > 1 else ")"))
             i = j
         elif op == "turn" and len(act) == 4:
             phases.append(f"turn {act[1]} ({act[2]}->{act[3]})")
@@ -751,8 +1076,11 @@ def _group_plan_phases(plan: list[list[str]]) -> list[str]:
         elif op == "move-arm" and len(act) == 3:
             phases.append(f"arm {act[1]}->{act[2]}")
             i += 1
-        elif op == "grasp" and len(act) == 3:
-            phases.append(f"grasp {act[1]}@{act[2]}")
+        elif op in ("grasp", "grasp-gentle") and len(act) == 3:
+            phases.append(f"{op} {act[1]}@{act[2]}")
+            i += 1
+        elif op in ("press-button", "open-door") and len(act) == 4:
+            phases.append(f"{op} {act[1]}@{act[2]}")
             i += 1
         else:
             phases.append(" ".join(act))

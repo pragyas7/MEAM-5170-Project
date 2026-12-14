@@ -373,12 +373,14 @@ class OpenAICompatClient:
 
 
 class GeminiClient:
-    """Google Gemini API client via Gemini REST / OpenAI-compatible endpoint (zero extra installs)."""
+    """Google Gemini API client via Gemini OpenAI-compatible endpoint with free-tier pacing & retries."""
 
-    def __init__(self, model: str = "gemini-2.5-flash", max_tokens: int = 2048, temperature: float = 0.0):
+    def __init__(self, model: str = "gemini-3.5-flash-lite", max_tokens: int = 2048, temperature: float = 0.0):
         api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
         if not api_key:
             raise LLMError("GEMINI_API_KEY (or GOOGLE_API_KEY) is not set")
+        self.min_interval = float(os.environ.get("GEMINI_MIN_INTERVAL", "4.0"))
+        self._last_call = 0.0
         self._inner = OpenAICompatClient(
             model=model,
             max_tokens=max_tokens,
@@ -388,7 +390,15 @@ class GeminiClient:
         )
 
     def complete(self, system: str, messages: list[dict], *, temperature: float | None = None) -> tuple[str, dict]:
-        return self._inner.complete(system, messages, temperature=temperature)
+        def _call() -> tuple[str, dict]:
+            if self.min_interval > 0 and self._last_call > 0:
+                wait = self.min_interval - (time.monotonic() - self._last_call)
+                if wait > 0:
+                    time.sleep(wait)
+            self._last_call = time.monotonic()
+            return self._inner.complete(system, messages, temperature=temperature)
+
+        return with_retries(_call)
 
 
 class HuggingFaceClient:
@@ -549,7 +559,7 @@ def build_client(
     if choice == "openai":
         return OpenAICompatClient(model or os.environ.get("OPENAI_MODEL", "gpt-4o"), max_tokens, temperature, base_url)
     if choice == "gemini":
-        return GeminiClient(model or os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"), max_tokens, temperature)
+        return GeminiClient(model or os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite"), max_tokens, temperature)
     if choice == "openrouter":
         key = os.environ.get("OPENROUTER_API_KEY")
         if not key:
@@ -572,14 +582,18 @@ def build_client(
     raise LLMError(f"Unknown provider {provider!r}")
 
 
-def with_retries(fn, tries: int = 4):
+def with_retries(fn, tries: int = 5):
     for k in range(tries):
         try:
             return fn()
-        except Exception:
+        except Exception as exc:
+            msg = str(exc)
+            if any(code in msg for code in ("HTTP 400", "HTTP 401", "HTTP 403", "HTTP 404")):
+                raise
             if k == tries - 1:
                 raise
-            time.sleep(2**k)
+            delay = min(60.0, 4.0 * (2**k)) if ("429" in msg or "RESOURCE_EXHAUSTED" in msg or "rate" in msg.lower()) else (2**k)
+            time.sleep(delay)
 
 
 def generate_plan(

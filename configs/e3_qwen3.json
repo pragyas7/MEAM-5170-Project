@@ -1,0 +1,30 @@
+{
+  "name": "E3-Qwen3",
+  "split": "test_id",
+  "n": 32,
+  "planner_mode": "hierarchical",
+  "tuned_fewshot": true,
+  "planners": [
+    "naive",
+    "oracle",
+    "llm",
+    "tuned_A",
+    "tuned_B",
+    "tuned_dpo_B"
+  ],
+  "llm_provider": "hf",
+  "tuned_provider": "hf",
+  "model": "Qwen/Qwen3-4B-Instruct-2507",
+  "max_tokens": 1024,
+  "adapters": {
+    "tuned_A": "runs/sft_qwen3_A",
+    "tuned_B": "runs/sft_qwen3_B",
+    "tuned_dpo_B": "runs/dpo_qwen3_B"
+  },
+  "robot_configs": {
+    "A": "configs/robot_default.json",
+    "B": "configs/robot_tight.json"
+  },
+  "output_dir": "results/e3_qwen3",
+  "K": 1
+}

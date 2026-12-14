@@ -84,11 +84,22 @@ class MuJoCoController:
         self.wall_geoms: set[int] = set()
         self.arm_geoms: set[int] = set()
         self.base_geoms: set[int] = set()
-        self.ground_geom_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "ground")
+        self.ground_geoms: set[int] = set()
+        self.door_geoms: dict[int, str] = {}
+        self.btn_geoms: dict[int, str] = {}
         for gid in range(model.ngeom):
             name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, gid) or ""
-            if name.startswith("wall_"):
+            if name == "ground" or name.startswith("ground_") or name.startswith("floor_region_"):
+                self.ground_geoms.add(gid)
+            elif name.startswith("wall_"):
                 self.wall_geoms.add(gid)
+            elif name.startswith("geom_door_"):
+                d_key = name[len("geom_door_") :]
+                if d_key.endswith("_2"):
+                    d_key = d_key[:-2]
+                self.door_geoms[gid] = d_key
+            elif name.startswith("geom_btn_"):
+                self.btn_geoms[gid] = name[len("geom_btn_") :]
             elif name in ("geom_arm_boom", "geom_palm", "geom_finger_left", "geom_finger_right"):
                 self.arm_geoms.add(gid)
             elif name in ("robot_chassis", "geom_wheel_left", "geom_wheel_right", "caster_front", "caster_rear"):
@@ -96,11 +107,36 @@ class MuJoCoController:
         self.robot_geoms = self.base_geoms | self.arm_geoms
         self.geom_to_box: dict[int, str] = {gid: bname for bname, gid in self.box_geom_ids.items()}
 
+        # Door & button state/joint/actuator maps (double-leaf doors: leaf 1 + leaf 2)
+        self.door_jnt_ids: dict[str, list[int]] = {}
+        self.door_act_ids: dict[str, list[int]] = {}
+        self.door_locked: dict[str, bool] = {}
+        self.door_open: dict[str, bool] = {}
+        self.btn_act_ids: dict[str, int] = {}
+        self.btn_geom_ids: dict[str, int] = {}
+        for d in layout.doorways:
+            if not d.has_door:
+                continue
+            self.door_jnt_ids[d.name] = [
+                mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"jnt_door_{d.name}"),
+                mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"jnt_door_{d.name}_2"),
+            ]
+            self.door_act_ids[d.name] = [
+                mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, f"act_door_{d.name}"),
+                mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, f"act_door_{d.name}_2"),
+            ]
+            self.door_locked[d.name] = bool(d.locked)
+            self.door_open[d.name] = False
+            if d.button_pose is not None:
+                self.btn_act_ids[d.name] = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, f"act_btn_{d.name}")
+                self.btn_geom_ids[d.name] = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"geom_btn_{d.name}")
+
         # Actuator setpoints & smooth velocity ramp state
         self.arm_target = 0.0
         self.lift_target = 0.0
         self.finger_target = 0.055  # open (31.8 cm span, safely narrower than chassis width)
         self.held_box: str | None = None
+        self.gentle_carry: bool = False
         self.hand_open = True
         self._v_cur = 0.0
         self._w_cur = 0.0
@@ -136,12 +172,28 @@ class MuJoCoController:
         yaw = _quat_yaw(self.data.xquat[bid])
         return float(pos[0]), float(pos[1]), yaw
 
-    def _apply_actuators(self, v_cmd: float, w_cmd: float, *, max_push_force: float | None = None) -> None:
+    def _apply_actuators(
+        self,
+        v_cmd: float,
+        w_cmd: float,
+        *,
+        max_push_force: float | None = None,
+        finger_force: float = 25.0,
+        lift_force: float = 350.0,
+        dv_scale: float = 1.0,
+        dw_scale: float = 1.0,
+    ) -> None:
         v_cmd = max(-self.rb.v_max, min(self.rb.v_max, v_cmd))
         w_cmd = max(-self.rb.w_max, min(self.rb.w_max, w_cmd))
+        if self.gentle_carry and self.held_box is not None:
+            dv_scale = min(dv_scale, 0.45)
+            dw_scale = min(dw_scale, 0.50)
+            held_mass = self.box_specs[self.held_box].mass
+            lift_force = min(lift_force, (held_mass + 0.45) * self.cfg.g + 3.0)
+            finger_force = min(finger_force, 3.5)
         # Slew-rate limit wheel commands so sudden steps never pitch the chassis or lift drive wheels
-        dv_lim = 2.2 * self.cfg.timestep
-        dw_lim = 5.5 * self.cfg.timestep
+        dv_lim = 2.2 * dv_scale * self.cfg.timestep
+        dw_lim = 5.5 * dw_scale * self.cfg.timestep
         self._v_cur += max(-dv_lim, min(dv_lim, v_cmd - self._v_cur))
         self._w_cur += max(-dw_lim, min(dw_lim, w_cmd - self._w_cur))
         wl = (self._v_cur - 0.5 * self._w_cur * self.track) / WHEEL_RADIUS
@@ -154,6 +206,9 @@ class MuJoCoController:
         else:
             self.model.actuator_forcerange[self.act_wl] = [-18.0, 18.0]
             self.model.actuator_forcerange[self.act_wr] = [-18.0, 18.0]
+        self.model.actuator_forcerange[self.act_fl] = [-finger_force, finger_force]
+        self.model.actuator_forcerange[self.act_fr] = [-finger_force, finger_force]
+        self.model.actuator_forcerange[self.act_lift] = [-lift_force, lift_force]
         self.data.ctrl[self.act_wl] = wl
         self.data.ctrl[self.act_wr] = wr
         self.data.ctrl[self.act_arm] = self.arm_target
@@ -172,6 +227,8 @@ class MuJoCoController:
         self,
         *,
         allowed_box: str | None = None,
+        allowed_door: str | None = None,
+        allowed_btn: str | None = None,
         action_name: str = "",
         near_door: bool = False,
     ) -> tuple[str | None, str, float]:
@@ -184,7 +241,7 @@ class MuJoCoController:
         for i in range(self.data.ncon):
             con = self.data.contact[i]
             g1, g2 = int(con.geom1), int(con.geom2)
-            if g1 == self.ground_geom_id or g2 == self.ground_geom_id:
+            if g1 in self.ground_geoms or g2 in self.ground_geoms:
                 continue
             mujoco.mj_contactForce(self.model, self.data, i, c_force)
             fn = float(abs(c_force[0]))
@@ -193,6 +250,41 @@ class MuJoCoController:
             if f_mag > peak_force:
                 peak_force = f_mag
             pen = float(-con.dist)
+
+            # Door panel contact check
+            d1 = self.door_geoms.get(g1)
+            d2 = self.door_geoms.get(g2)
+            if d1 is not None or d2 is not None:
+                dname = d1 if d1 is not None else d2
+                other = g2 if d1 is not None else g1
+                if dname != allowed_door and (other in self.robot_geoms or other == held_gid or other == allowed_gid):
+                    if f_mag > self.cfg.wall_force_tol or pen > self.cfg.wall_contact_tol:
+                        assert dname is not None
+                        if self.door_locked.get(dname, False):
+                            return (
+                                "door_locked",
+                                f"Door {dname} is locked during {action_name}; press its button to unlock first.",
+                                peak_force,
+                            )
+                        if not self.door_open.get(dname, False):
+                            return (
+                                "door_closed",
+                                f"Door {dname} is closed during {action_name}; push it open with open-door first.",
+                                peak_force,
+                            )
+                        return (
+                            "doorway_collision",
+                            f"Collided with door {dname} during {action_name} (force={f_mag:.1f} N).",
+                            peak_force,
+                        )
+
+            # Button contact check (ignore intentional button presses)
+            btn1 = self.btn_geoms.get(g1)
+            btn2 = self.btn_geoms.get(g2)
+            if btn1 is not None or btn2 is not None:
+                bdoor = btn1 if btn1 is not None else btn2
+                if bdoor == allowed_btn:
+                    continue
 
             # Wall contact check
             is_wall = (g1 in self.wall_geoms) or (g2 in self.wall_geoms)
@@ -256,19 +348,37 @@ class MuJoCoController:
                 return True
         return False
 
-    def _box_near_wp(self, wp_name: str, *, exclude: set[str] | None = None) -> str | None:
+    def _box_near_wp(self, wp_name: str, *, exclude: set[str] | None = None, tol: float = 0.42) -> str | None:
         wp = self.wp_map[wp_name]
         exclude = exclude or set()
         for name in self.box_body_ids:
             if name in exclude:
                 continue
             bx, by, _ = self.box_pose(name)
-            if math.hypot(bx - wp.x, by - wp.y) < 0.42:
+            if math.hypot(bx - wp.x, by - wp.y) < tol:
                 return name
         return None
 
-    def _step_sim(self, v_cmd: float, w_cmd: float, *, max_push_force: float | None = None) -> float:
-        self._apply_actuators(v_cmd, w_cmd, max_push_force=max_push_force)
+    def _step_sim(
+        self,
+        v_cmd: float,
+        w_cmd: float,
+        *,
+        max_push_force: float | None = None,
+        finger_force: float = 25.0,
+        lift_force: float = 350.0,
+        dv_scale: float = 1.0,
+        dw_scale: float = 1.0,
+    ) -> float:
+        self._apply_actuators(
+            v_cmd,
+            w_cmd,
+            max_push_force=max_push_force,
+            finger_force=finger_force,
+            lift_force=lift_force,
+            dv_scale=dv_scale,
+            dw_scale=dw_scale,
+        )
         mujoco.mj_step(self.model, self.data)
         self._step_counter += 1
         self._maybe_capture()
@@ -324,42 +434,53 @@ class MuJoCoController:
 
     def exec_open_hand(self) -> ActionOutcome:
         was_holding = self.held_box
+        was_gentle = self.gentle_carry
         cost = 0.0
         _, _, th0 = self.robot_pose()
         cardinal_th = round(th0 / (0.5 * math.pi)) * (0.5 * math.pi)
         if self.held_box is not None:
-            # Lower box smoothly to floor, open jaws wide, then release weld cleanly
-            self.lift_target = 0.0
-            for _ in range(18):
-                cost += self._step_sim(0.0, 0.0)
+            bobj = self.box_specs[self.held_box]
+            # Lower box smoothly to floor before releasing weld so it never bounces/slides on ice
+            lift_cap = ((bobj.mass + 0.45) * self.cfg.g + 2.4) if was_gentle else 350.0
+            start_lift = self.lift_target
+            n_down = 45 if was_gentle else 32
+            for k in range(n_down):
+                u = _smooth_step((k + 1) / n_down)
+                self.lift_target = start_lift * (1.0 - u)
+                cost += self._step_sim(0.0, 0.0, lift_force=lift_cap)
+            for _ in range(8):
+                cost += self._step_sim(0.0, 0.0, lift_force=lift_cap)
             wid = self.box_weld_ids[self.held_box]
             self.data.eq_active[wid] = 0
             self.held_box = None
+        self.gentle_carry = False
         self.hand_open = True
         self.finger_target = 0.055
         for _ in range(20):
-            cost += self._step_sim(0.0, 0.0)
+            cost += self._step_sim(0.0, 0.0, finger_force=3.5 if was_gentle else 25.0)
         # Gently retreat 22 cm with locked cardinal heading so fingers clear the released box cleanly
         if was_holding is not None:
             rx0, ry0, _ = self.robot_pose()
-            for _ in range(70):
+            retreat_v = -0.16 if was_gentle else -0.30
+            retreat_steps = 110 if was_gentle else 70
+            for _ in range(retreat_steps):
                 rx, ry, th = self.robot_pose()
                 if math.hypot(rx - rx0, ry - ry0) >= 0.22:
                     break
                 w_hold = max(-self.rb.w_max, min(self.rb.w_max, 4.0 * _wrap(cardinal_th - th)))
-                cost += self._step_sim(-0.30, w_hold)
+                cost += self._step_sim(retreat_v, w_hold)
                 reason, _, _ = self._inspect_contacts(allowed_box=was_holding, action_name="open-hand-retreat")
                 if reason:
                     break
             for _ in range(10):
                 cost += self._step_sim(0.0, 0.0)
-        return ActionOutcome(True, message="hand open", sim_time=0.65, cost=cost)
+        return ActionOutcome(True, message="hand open", sim_time=1.10 if was_gentle else 0.65, cost=cost)
 
     def exec_turn(self, loc: str, h1: str, h2: str) -> ActionOutcome:
         rx, ry, th0 = self.robot_pose()
         target_th = HEADING_ANGLE[h2]
         delta = _wrap(target_th - th0)
-        local_box = self._box_near_wp(loc, exclude={self.held_box} if self.held_box else set())
+        local_box = self._box_near_wp(loc, exclude={self.held_box} if self.held_box else set(), tol=0.55)
 
         # Hidden-physics check also reinforced by real MuJoCo wall sweep:
         # if arm is extended (or holding a box) at a `no_turn_arm` waypoint, check physical clearance
@@ -385,10 +506,11 @@ class MuJoCoController:
                 peak,
             )
 
-        dur = max(0.5, abs(delta) / max(0.20, 0.55 * self.rb.w_max))
+        dur = max(0.5, abs(delta) / max(0.20, 0.55 * (0.55 if self.gentle_carry else 1.0) * self.rb.w_max))
         max_steps = int(round((1.6 * dur + 3.0) / self.cfg.timestep))
         wp_loc = self.wp_map[loc]
         hold_pivot = (local_box is None) and (math.hypot(wp_loc.x - rx, wp_loc.y - ry) < 0.35)
+        w_cap = min(self.rb.w_max, 0.55) if self.gentle_carry else self.rb.w_max
         cost = 0.0
         peak = 0.0
         for k in range(max_steps):
@@ -401,7 +523,7 @@ class MuJoCoController:
             raw_w = 4.5 * err
             if abs(raw_w) < 0.28 and abs(err) > 0.04:
                 raw_w = math.copysign(0.28, err)
-            w_cmd = max(-self.rb.w_max, min(self.rb.w_max, raw_w))
+            w_cmd = max(-w_cap, min(w_cap, raw_w))
             v_pivot = 0.0
             if hold_pivot:
                 along_p = (wp_loc.x - rx_c) * math.cos(th) + (wp_loc.y - ry_c) * math.sin(th)
@@ -501,7 +623,9 @@ class MuJoCoController:
         # Only lock steering strictly straight when ACTUALLY traversing a doorway or alcove interior
         tight_passage = near_door or wp_b.kind == "alcove" or self.wp_map[a].kind in ("alcove", "door-mid")
         v_cap = min(self.rb.v_max, 0.34) if (tight_passage and self.held_box is not None) else self.rb.v_max
-        extra_t = 3.6 if self.held_box is not None else 2.6
+        if self.gentle_carry:
+            v_cap = min(v_cap, 0.20)
+        extra_t = 4.5 if self.gentle_carry else (3.6 if self.held_box is not None else 2.6)
         max_time = max(2.4, dist_total / max(0.15, 0.45 * v_cap) + extra_t)
         max_steps = int(round(max_time / self.cfg.timestep))
         cost = 0.0
@@ -629,7 +753,7 @@ class MuJoCoController:
             peak,
         )
 
-    def exec_grasp(self, obj_name: str, loc: str) -> ActionOutcome:
+    def exec_grasp(self, obj_name: str, loc: str, *, gentle: bool = False) -> ActionOutcome:
         bobj = self.box_specs[obj_name]
         # Physical gripper payload check
         if bobj.mass > self.rb.max_grasp_mass + 1e-6:
@@ -659,6 +783,7 @@ class MuJoCoController:
         cardinal_th = round(th / (0.5 * math.pi)) * (0.5 * math.pi)
         self.hand_open = False
         self.finger_target = -0.01
+        finger_cap = 3.0 if gentle else 25.0
         cost = 0.0
         for _ in range(40):
             _, _, th_now = self.robot_pose()
@@ -669,7 +794,10 @@ class MuJoCoController:
             if abs(raw_wg) < 0.25 and abs(err_g) > 0.015:
                 raw_wg = math.copysign(0.25, err_g)
             w_hold = max(-self.rb.w_max, min(self.rb.w_max, raw_wg))
-            cost += self._step_sim(0.0, w_hold)
+            cost += self._step_sim(0.0, w_hold, finger_force=finger_cap)
+        if gentle:
+            for _ in range(30):
+                cost += self._step_sim(0.0, 0.0, finger_force=finger_cap)
 
         # Configure MuJoCo weld: parallel jaws square the box cleanly to nearest 90 deg relative to palm
         wid = self.box_weld_ids[obj_name]
@@ -686,25 +814,66 @@ class MuJoCoController:
         dyaw = round(dyaw / (0.5 * math.pi)) * (0.5 * math.pi)
         q_rel = np.array([math.cos(0.5 * dyaw), 0.0, 0.0, math.sin(0.5 * dyaw)], dtype=float)
         self.model.eq_data[wid, 0:3] = [0.0, 0.0, 0.0]
-        self.model.eq_data[wid, 3:6] = [rel_x, rel_y, 0.03]
+        self.model.eq_data[wid, 3:6] = [rel_x, rel_y, 0.012]
         self.model.eq_data[wid, 6:10] = q_rel
         self.data.eq_active[wid] = 1
         self.held_box = obj_name
+        self.gentle_carry = gentle
 
         # Lift cleanly off the floor while actively holding cardinal heading steady
-        self.lift_target = 0.055
-        for _ in range(25):
-            _, _, th_now = self.robot_pose()
-            w_hold = max(-self.rb.w_max, min(self.rb.w_max, 5.0 * _wrap(cardinal_th - th_now)))
-            cost += self._step_sim(0.0, w_hold)
+        static_weight = (bobj.mass + 0.36) * self.cfg.g
+        f_limit = bobj.fragile_max_force if bobj.fragile_max_force is not None else self.cfg.fragile_lift_force_tol
+        peak_excess = 0.0
+        if gentle:
+            lift_cap = static_weight + 2.2
+            n_lift = 85
+            for k in range(n_lift):
+                u = _smooth_step((k + 1) / n_lift)
+                self.lift_target = 0.055 * u
+                _, _, th_now = self.robot_pose()
+                w_hold = max(-self.rb.w_max, min(self.rb.w_max, 5.0 * _wrap(cardinal_th - th_now)))
+                cost += self._step_sim(0.0, w_hold, finger_force=finger_cap, lift_force=lift_cap)
+                excess = max(0.0, abs(float(self.data.actuator_force[self.act_lift])) - static_weight)
+                peak_excess = max(peak_excess, excess)
+            if bobj.fragile and peak_excess > f_limit:
+                return ActionOutcome(
+                    False,
+                    "fragile_damage",
+                    f"Gentle grasp/lift of fragile {obj_name} still exceeded {f_limit:.1f} N ({peak_excess:.1f} N).",
+                    n_lift * self.cfg.timestep,
+                    cost,
+                    peak_excess,
+                )
+        else:
+            self.lift_target = 0.055
+            for k in range(25):
+                _, _, th_now = self.robot_pose()
+                w_hold = max(-self.rb.w_max, min(self.rb.w_max, 5.0 * _wrap(cardinal_th - th_now)))
+                cost += self._step_sim(0.0, w_hold, finger_force=finger_cap, lift_force=350.0)
+                excess = max(0.0, abs(float(self.data.actuator_force[self.act_lift])) - static_weight)
+                finger_f = max(
+                    abs(float(self.data.actuator_force[self.act_fl])),
+                    abs(float(self.data.actuator_force[self.act_fr])),
+                )
+                peak_excess = max(peak_excess, excess, finger_f)
+                if bobj.fragile and peak_excess > f_limit:
+                    return ActionOutcome(
+                        False,
+                        "fragile_damage",
+                        f"Fast grasp/lift of fragile {obj_name} applied {peak_excess:.1f} N shock (> {f_limit:.1f} N limit). Use grasp-gentle instead.",
+                        (k + 1) * self.cfg.timestep,
+                        cost,
+                        peak_excess,
+                    )
 
         # If grasping at an open room waypoint (not a tight alcove or doorway), pull the robot base
         # forward onto `loc` so any subsequent 90-degree turn rotates cleanly on the waypoint grid.
         wp = self.wp_map[loc]
         if wp.kind in ("room-center", "spot", "zone") and loc not in self.layout.no_turn_arm:
             c_th, s_th = math.cos(cardinal_th), math.sin(cardinal_th)
+            v_adv_cap = min(self.rb.v_max, 0.20) if gentle else self.rb.v_max
             # Check room ahead before advancing so we never push the lifted box into a wall
-            for _ in range(180):
+            for _ in range(240 if gentle else 180):
                 rx_c, ry_c, th_c = self.robot_pose()
                 along = (wp.x - rx_c) * c_th + (wp.y - ry_c) * s_th
                 if along <= 0.05:
@@ -713,15 +882,16 @@ class MuJoCoController:
                 bx_c, by_c, _ = self.box_pose(obj_name)
                 if not self._point_clear_of_walls(bx_c, by_c, margin=0.5 * max(bobj.sx, bobj.sy) + 0.14):
                     break
-                v_adv = min(self.rb.v_max, max(0.12, 1.8 * along))
+                v_adv = min(v_adv_cap, max(0.10 if gentle else 0.12, 1.8 * along))
                 w_adv = max(-self.rb.w_max, min(self.rb.w_max, 4.0 * _wrap(cardinal_th - th_c)))
-                cost += self._step_sim(v_adv, w_adv)
+                cost += self._step_sim(v_adv, w_adv, finger_force=finger_cap)
                 reason, _, _ = self._inspect_contacts(allowed_box=obj_name, action_name="grasp-center")
                 if reason:
                     break
             for _ in range(10):
-                cost += self._step_sim(0.0, 0.0)
-        return ActionOutcome(True, message=f"grasped {obj_name}", sim_time=0.40, cost=cost)
+                cost += self._step_sim(0.0, 0.0, finger_force=finger_cap)
+        sim_t = 1.35 if gentle else 0.40
+        return ActionOutcome(True, message=f"grasped {obj_name}{' (gentle)' if gentle else ''}", sim_time=sim_t, cost=cost, peak_contact_force=peak_excess)
 
     def _point_clear_of_walls(self, px: float, py: float, margin: float) -> bool:
         for w in self.layout.walls:
@@ -736,41 +906,64 @@ class MuJoCoController:
                     return False
         return True
 
-    def exec_push(self, obj_name: str, a: str, b: str, h: str) -> ActionOutcome:
+    def _effective_mu_along(self, bobj: BoxState, x0: float, y0: float, x1: float, y1: float) -> tuple[float, float, str | None]:
+        """Return `(min_mu, max_mu, crossed_surface)` along segment `(x0, y0) -> (x1, y1)`."""
+        mus: list[float] = []
+        crossed: str | None = None
+        for i in range(9):
+            u = i / 8.0
+            px = x0 + u * (x1 - x0)
+            py = y0 + u * (y1 - y0)
+            fr = self.layout.surface_at(px, py)
+            if fr is not None:
+                mus.append(fr.mu_floor)
+                if fr.surface == "carpet" or crossed is None:
+                    crossed = fr.surface
+            else:
+                mus.append(bobj.mu)
+        return min(mus), max(mus), crossed
+
+    def exec_push(self, obj_name: str, a: str, b: str, h: str, *, gentle: bool = False) -> ActionOutcome:
         bobj = self.box_specs[obj_name]
-        req_force = bobj.mu * bobj.mass * self.cfg.g
+        wp_a, wp_b = self.wp_map[a], self.wp_map[b]
+        bx0, by0, _ = self.box_pose(obj_name)
+        min_eff_mu, max_eff_mu, crossed_surface = self._effective_mu_along(bobj, bx0, by0, wp_b.x, wp_b.y)
+        req_force = max_eff_mu * bobj.mass * self.cfg.g
         near_door = self._edge_near_door(a, b)
 
-        # 1. Real Coulomb friction vs push-force limit
+        # 1. Real Coulomb friction vs push-force limit (including high-friction carpet zones)
         if req_force > self.rb.max_push_force + 1e-6:
-            # Briefly simulate wheel stall against the heavy box for visual fidelity
             cost = 0.0
             for _ in range(25):
                 cost += self._step_sim(0.35 * self.rb.v_max, 0.0, max_push_force=self.rb.max_push_force)
+            surf_note = f" on high-friction {crossed_surface}" if crossed_surface == "carpet" else ""
             return ActionOutcome(
                 False,
                 "push_force_exceeded",
-                f"Cannot push {obj_name}: Coulomb friction mu*m*g={req_force:.1f} N exceeds max_push_force={self.rb.max_push_force:.1f} N.",
+                f"Cannot push {obj_name}{surf_note}: Coulomb friction mu*m*g={req_force:.1f} N exceeds max_push_force={self.rb.max_push_force:.1f} N. Grasp it instead.",
                 0.25,
                 cost,
                 req_force,
             )
 
         # 2. Fragile box push damage check
-        if bobj.fragile and req_force > self.cfg.fragile_push_force_tol:
+        f_limit = bobj.fragile_max_force if bobj.fragile_max_force is not None else self.cfg.fragile_push_force_tol
+        if bobj.fragile and (not gentle or req_force > f_limit):
             return ActionOutcome(
                 False,
                 "fragile_damage",
-                f"Pushing fragile {obj_name} applies {req_force:.1f} N contact shock (> {self.cfg.fragile_push_force_tol:.1f} N limit). Grasp and carry it gently instead.",
+                (
+                    f"Pushing fragile {obj_name} ({'fast' if not gentle else f'force={req_force:.1f} N'}) "
+                    f"exceeds {f_limit:.1f} N damage tolerance. Use grasp-gentle or push-gentle instead."
+                ),
                 0.15,
                 0.15,
-                req_force,
+                max(req_force, f_limit + 1.0),
             )
 
-        # 3. Slippery box non-prehensile push instability check
-        wp_a, wp_b = self.wp_map[a], self.wp_map[b]
+        # 3. Slippery box non-prehensile push instability check (intrinsic low-mu box on normal floor)
         edge_len = math.hypot(wp_b.x - wp_a.x, wp_b.y - wp_a.y)
-        if bobj.mu < self.cfg.slip_mu_threshold and edge_len > 0.70:
+        if not gentle and bobj.mu < self.cfg.slip_mu_threshold and edge_len > 0.70:
             return ActionOutcome(
                 False,
                 "slip_drift",
@@ -796,22 +989,17 @@ class MuJoCoController:
         # 5. Physically push the box across the floor in MuJoCo!
         dx, dy = HEADING_VEC[h]
         target_th = HEADING_ANGLE[h]
-        bx0, by0, _ = self.box_pose(obj_name)
         rx0, ry0, _ = self.robot_pose()
         half_along = 0.5 * (bobj.sx if h in ("east", "west") else bobj.sy)
         push_standoff = 0.5 * self.rb.length + self.arm_target + half_along + 0.02
 
-        # Check if robot is behind the box along heading `h`; if it just turned at a corner,
-        # align cleanly behind the `-h` push face (rejecting if that push-face position hits a wall).
         rel_along = (bx0 - rx0) * dx + (by0 - ry0) * dy
         rel_lat = abs(-(bx0 - rx0) * dy + (by0 - ry0) * dx)
-        if rel_along < 0.10 or rel_lat > 0.25:
-            # Align robot cleanly to the -h face of the box (checking wall clearance in MuJoCo!)
+        if rel_along < 0.10 or rel_lat > 0.14:
             align_x = bx0 - (push_standoff + 0.04) * dx
             align_y = by0 - (push_standoff + 0.04) * dy
             qz_w = math.cos(0.5 * target_th)
             qz_z = math.sin(0.5 * target_th)
-            # Temporarily place and check for wall overlap via MuJoCo forward kinematics
             qpos_bak = self.data.qpos.copy()
             qvel_bak = self.data.qvel.copy()
             self.data.qpos[0] = align_x
@@ -833,11 +1021,21 @@ class MuJoCoController:
                 )
 
         dist_total = math.hypot(wp_b.x - bx0, wp_b.y - by0)
-        # Push speed scales down slightly with heavy boxes
-        push_v_max = max(0.18, self.rb.v_max * max(0.45, 1.0 - 0.5 * req_force / max(1.0, self.rb.max_push_force)))
-        max_time = max(2.2, dist_total / max(0.12, 0.45 * push_v_max) + 2.8)
+        on_ice = min_eff_mu < 0.12
+        if gentle:
+            push_v_max = min(self.rb.v_max, 0.14)
+            dv_scale = 0.35
+            push_force_cap = min(self.rb.max_push_force, f_limit) if bobj.fragile else self.rb.max_push_force
+        else:
+            push_v_max = max(0.18, self.rb.v_max * max(0.45, 1.0 - 0.5 * req_force / max(1.0, self.rb.max_push_force)))
+            dv_scale = 1.0
+            push_force_cap = max(self.rb.max_push_force, 2.2 * req_force + 18.0)
+
+        max_time = max(2.2, dist_total / max(0.10, 0.45 * push_v_max) + (4.2 if gentle else 2.8))
         max_steps = int(round(max_time / self.cfg.timestep))
 
+        box_bid = self.box_body_ids[obj_name]
+        box_jnt_adr = int(self.model.jnt_dofadr[mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, f"jnt_box_{obj_name}")])
         cost = 0.0
         peak = 0.0
         for k in range(max_steps):
@@ -847,28 +1045,80 @@ class MuJoCoController:
             ey = wp_b.y - by
             along = ex * dx + ey * dy
             if along <= 0.06:
-                # Briefly back off ~5 cm so the palm cleanly breaks contact before retracting/turning
+                # Back off ~5 cm so the palm cleanly breaks contact
                 for _ in range(18):
                     _, _, th_b = self.robot_pose()
                     w_b = max(-self.rb.w_max, min(self.rb.w_max, 4.0 * _wrap(target_th - th_b)))
                     cost += self._step_sim(-0.28, w_b)
-                self._step_sim(0.0, 0.0)
+                    reason_b, msg_b, pf_b = self._inspect_contacts(
+                        allowed_box=obj_name,
+                        action_name=f"push-backoff({obj_name},{a}->{b})",
+                        near_door=near_door,
+                    )
+                    peak = max(peak, pf_b)
+                    if reason_b:
+                        return ActionOutcome(False, reason_b, msg_b, (k + 1) * self.cfg.timestep, cost, peak)
+                # Let box coast to rest (on low-friction ice, fast pushes slide right past the target!)
+                settle_steps = 220 if on_ice else 15
+                actual_settle = 0
+                for ks in range(settle_steps):
+                    actual_settle += 1
+                    cost += self._step_sim(0.0, 0.0)
+                    reason_s, msg_s, pf_s = self._inspect_contacts(
+                        allowed_box=obj_name,
+                        action_name=f"push-coast({obj_name},{a}->{b})",
+                        near_door=near_door,
+                    )
+                    peak = max(peak, pf_s)
+                    if reason_s:
+                        if on_ice and not gentle and reason_s in ("wall_collision", "doorway_collision"):
+                            return ActionOutcome(
+                                False,
+                                "slip_drift",
+                                f"Box {obj_name} slid out of control on low-friction ice during {a}->{b}: {msg_s}",
+                                (k + 19 + actual_settle) * self.cfg.timestep,
+                                cost,
+                                peak,
+                            )
+                        return ActionOutcome(False, reason_s, msg_s, (k + 19 + actual_settle) * self.cfg.timestep, cost, peak)
+                    bvx = float(self.data.qvel[box_jnt_adr])
+                    bvy = float(self.data.qvel[box_jnt_adr + 1])
+                    if ks >= 15 and math.hypot(bvx, bvy) < 0.015:
+                        break
+                bx_e, by_e, _ = self.box_pose(obj_name)
+                ex_e, ey_e = wp_b.x - bx_e, wp_b.y - by_e
+                along_e = ex_e * dx + ey_e * dy
+                lat_e = abs(-ex_e * dy + ey_e * dx)
+                if on_ice and not gentle and (along_e < -0.15 or lat_e > 0.15):
+                    return ActionOutcome(
+                        False,
+                        "slip_drift",
+                        f"Box {obj_name} slid past {b} on low-friction ice surface (overshoot={max(0.0, -along_e):.2f} m). Use push-gentle or grasp instead.",
+                        (k + 19 + actual_settle) * self.cfg.timestep,
+                        cost,
+                        peak,
+                    )
                 return ActionOutcome(
                     True,
-                    message=f"pushed {obj_name} {a}->{b}",
-                    sim_time=(k + 19) * self.cfg.timestep,
+                    message=f"pushed {obj_name} {a}->{b}{' (gentle)' if gentle else ''}",
+                    sim_time=(k + 19 + actual_settle) * self.cfg.timestep,
                     cost=cost,
                     peak_contact_force=peak,
                 )
 
-            v_cmd = min(push_v_max, max(0.16, 1.8 * along))
+            if on_ice and not gentle:
+                v_cmd = self.rb.v_max
+            elif gentle:
+                v_cmd = min(push_v_max, max(0.08, 1.4 * along))
+            else:
+                v_cmd = min(push_v_max, max(0.16, 1.8 * along))
             th_err = _wrap(target_th - th)
             box_lat = -(wp_b.x - bx) * dy + (wp_b.y - by) * dx
             rel_lat_err = -(bx - rx) * dy + (by - ry) * dx
-            # Guide pushed box gently onto the waypoint centerline while tracking behind box center
-            steer_lat = max(-0.18, min(0.18, 1.2 * rel_lat_err + 1.4 * box_lat))
+            lat_gain_box = 0.0 if max(bobj.sx, bobj.sy) > 0.55 else 0.45
+            steer_lat = max(-0.18, min(0.18, 1.3 * rel_lat_err - lat_gain_box * box_lat))
             w_cmd = max(-self.rb.w_max, min(self.rb.w_max, 3.5 * th_err + steer_lat))
-            cost += self._step_sim(v_cmd, w_cmd, max_push_force=max(self.rb.max_push_force, 2.2 * req_force + 18.0))
+            cost += self._step_sim(v_cmd, w_cmd, max_push_force=push_force_cap, dv_scale=dv_scale)
 
             reason, msg, pf = self._inspect_contacts(
                 allowed_box=obj_name,
@@ -884,7 +1134,7 @@ class MuJoCoController:
         if rem <= self.cfg.waypoint_tol + 0.08:
             return ActionOutcome(
                 True,
-                message=f"pushed {obj_name} {a}->{b}",
+                message=f"pushed {obj_name} {a}->{b}{' (gentle)' if gentle else ''}",
                 sim_time=max_steps * self.cfg.timestep,
                 cost=cost,
                 peak_contact_force=peak,
@@ -897,3 +1147,149 @@ class MuJoCoController:
             cost,
             peak,
         )
+
+    def exec_press_button(self, door_name: str, loc: str, heading: str) -> ActionOutcome:
+        if door_name not in self.door_locked:
+            return ActionOutcome(False, "pddl_invalid", f"Door {door_name} has no lock/button.", 0.0, 0.0)
+        wp = self.wp_map[loc]
+        rx, ry, _ = self.robot_pose()
+        if math.hypot(rx - wp.x, ry - wp.y) > 0.45:
+            return ActionOutcome(False, "goal_not_reached", f"Robot too far from button waypoint {loc}.", 0.0, 0.0)
+
+        target_th = HEADING_ANGLE[heading]
+        cost = 0.0
+        peak = 0.0
+        # Align squarely toward button on wall
+        for _ in range(60):
+            _, _, th = self.robot_pose()
+            err = _wrap(target_th - th)
+            if abs(err) < 0.015:
+                break
+            cost += self._step_sim(0.0, max(-self.rb.w_max, min(self.rb.w_max, 4.5 * err)))
+
+        # Extend arm to physically depress the button cap
+        n_ext = 45
+        start_arm = self.arm_target
+        for k in range(n_ext):
+            u = _smooth_step((k + 1) / n_ext)
+            self.arm_target = start_arm + u * (self.rb.arm_extra - start_arm)
+            _, _, th = self.robot_pose()
+            w_hold = max(-self.rb.w_max, min(self.rb.w_max, 4.5 * _wrap(target_th - th)))
+            cost += self._step_sim(0.0, w_hold)
+            reason, msg, pf = self._inspect_contacts(allowed_btn=door_name, action_name=f"press-button({door_name})")
+            peak = max(peak, pf)
+            if reason:
+                return ActionOutcome(False, reason, msg, (k + 1) * self.cfg.timestep, cost, peak)
+
+        # Hold briefly to actuate button & release door lock
+        for _ in range(12):
+            cost += self._step_sim(0.0, 0.0)
+
+        self.door_locked[door_name] = False
+        for act_id in self.door_act_ids[door_name]:
+            self.model.actuator_forcerange[act_id] = [0.0, 0.0]
+        if door_name in self.btn_geom_ids:
+            self.model.geom_rgba[self.btn_geom_ids[door_name]] = [0.18, 0.80, 0.35, 1.0]
+
+        # Retract arm back to stowed
+        n_ret = 45
+        for k in range(n_ret):
+            u = _smooth_step((k + 1) / n_ret)
+            self.arm_target = self.rb.arm_extra * (1.0 - u)
+            _, _, th = self.robot_pose()
+            w_hold = max(-self.rb.w_max, min(self.rb.w_max, 4.5 * _wrap(target_th - th)))
+            cost += self._step_sim(0.0, w_hold)
+        self.arm_target = 0.0
+        for _ in range(8):
+            cost += self._step_sim(0.0, 0.0)
+        return ActionOutcome(True, message=f"unlocked {door_name}", sim_time=1.10, cost=cost, peak_contact_force=peak)
+
+    def exec_open_door(self, door_name: str, loc: str, heading: str) -> ActionOutcome:
+        if door_name not in self.door_locked:
+            return ActionOutcome(False, "pddl_invalid", f"Door {door_name} has no physical door panel.", 0.0, 0.0)
+        wp = self.wp_map[loc]
+        rx, ry, _ = self.robot_pose()
+        if math.hypot(rx - wp.x, ry - wp.y) > 0.45:
+            return ActionOutcome(False, "goal_not_reached", f"Robot too far from door approach waypoint {loc}.", 0.0, 0.0)
+        target_th = HEADING_ANGLE[heading]
+        cost = 0.0
+        peak = 0.0
+
+        # Align toward the door panel
+        for _ in range(60):
+            _, _, th = self.robot_pose()
+            err = _wrap(target_th - th)
+            if abs(err) < 0.015:
+                break
+            cost += self._step_sim(0.0, max(-self.rb.w_max, min(self.rb.w_max, 4.5 * err)))
+
+        if self.door_locked[door_name]:
+            # Physically bump into locked door so failure is grounded in MuJoCo
+            for _ in range(25):
+                cost += self._step_sim(0.25, 0.0)
+            return ActionOutcome(
+                False,
+                "door_locked",
+                f"Door {door_name} is locked and cannot be pushed open; press its button first.",
+                0.25,
+                cost,
+            )
+
+        if self.door_open.get(door_name, False):
+            return ActionOutcome(True, message=f"{door_name} already open", sim_time=0.05, cost=cost)
+
+        jnt_ids = self.door_jnt_ids[door_name]
+        act_ids = self.door_act_ids[door_name]
+        qadrs = [int(self.model.jnt_qposadr[j]) for j in jnt_ids]
+        opened = False
+        push_steps = 360
+        for k in range(push_steps):
+            angs = [float(self.data.qpos[q]) for q in qadrs]
+            if all(abs(a) >= 0.65 for a in angs):
+                opened = True
+                break
+            _, _, th = self.robot_pose()
+            w_cmd = max(-self.rb.w_max, min(self.rb.w_max, 4.5 * _wrap(target_th - th)))
+            cost += self._step_sim(0.38, w_cmd)
+            reason, msg, pf = self._inspect_contacts(
+                allowed_door=door_name,
+                action_name=f"open-door({door_name})",
+                near_door=True,
+            )
+            peak = max(peak, pf)
+            if reason:
+                return ActionOutcome(False, reason, msg, (k + 1) * self.cfg.timestep, cost, peak)
+
+        angs = [float(self.data.qpos[q]) for q in qadrs]
+        if not opened and any(abs(a) < 0.55 for a in angs):
+            return ActionOutcome(
+                False,
+                "door_closed",
+                f"Failed to push door {door_name} open (angles={[round(a, 2) for a in angs]} rad).",
+                push_steps * self.cfg.timestep,
+                cost,
+                peak,
+            )
+
+        # Magnetic door-stop latches both leaves cleanly open at +/-95 deg (flared clear of doorway & room centers)
+        for act_id, ang in zip(act_ids, angs):
+            self.model.actuator_forcerange[act_id] = [-60.0, 60.0]
+            self.data.ctrl[act_id] = math.copysign(1.65, ang if abs(ang) > 0.05 else 1.0)
+        for _ in range(30):
+            cost += self._step_sim(0.0, 0.0)
+        self.door_open[door_name] = True
+
+        # Back cleanly back to approach waypoint `loc`
+        dx, dy = HEADING_VEC[heading]
+        for _ in range(180):
+            rx, ry, th = self.robot_pose()
+            along = (wp.x - rx) * dx + (wp.y - ry) * dy
+            if along >= -0.04:
+                break
+            w_cmd = max(-self.rb.w_max, min(self.rb.w_max, 4.5 * _wrap(target_th - th)))
+            cost += self._step_sim(-0.28, w_cmd)
+        for _ in range(20):
+            _, _, th = self.robot_pose()
+            w_cmd = max(-self.rb.w_max, min(self.rb.w_max, 4.5 * _wrap(target_th - th)))
+            cost += self._step_sim(0.0, w_cmd)
+        return ActionOutcome(True, message=f"opened {door_name}", sim_time=1.40, cost=cost, peak_contact_force=peak)

@@ -65,3 +65,13 @@ def test_scenario_record_matches_generate_plans_schema():
     for key in ("id", "family", "description", "pddl_problem", "symbolic", "layout"):
         assert key in sc
     assert set(OPPOSITE.keys()) == set(HEADING_VEC.keys())
+
+
+def test_doors_buttons_and_floor_regions_across_split():
+    lays = load_split("test_id", 16)
+    has_door_count = sum(1 for l in lays for d in l.doorways if d.has_door)
+    no_door_count = sum(1 for l in lays for d in l.doorways if not d.has_door)
+    assert has_door_count >= 1 and no_door_count >= 1, "Some doorways should have buttons/doors, not all"
+    assert any(fr.surface == "ice" and fr.mu_floor < 0.08 for l in lays for fr in l.floor_regions)
+    assert any(fr.surface == "carpet" and fr.mu_floor >= 2.4 for l in lays for fr in l.floor_regions)
+    assert any(b.fragile for l in lays for b in l.state.boxes)

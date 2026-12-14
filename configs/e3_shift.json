@@ -18,7 +18,7 @@
   "llm_provider": "hf",
   "tuned_provider": "hf",
   "model": "Qwen/Qwen2.5-3B-Instruct",
-  "max_tokens": 260,
+  "max_tokens": 512,
   "adapters": {
     "tuned_A": "runs/sft_3060_A",
     "tuned_B": "runs/sft_3060_B",

@@ -24,6 +24,7 @@ from .models import (
     Alcove,
     BoxState,
     Doorway,
+    FloorRegion,
     Goal,
     GoalAtom,
     Layout,
@@ -38,9 +39,10 @@ from .models import (
     Zone,
 )
 
-FAMILIES = ["relocate", "relocate_return", "multi_relocate", "no_turn", "blocked_door"]
+FAMILIES = ["relocate", "relocate_return", "multi_relocate", "no_turn", "blocked_door", "blocked_relocate"]
 ID_FAMILIES = ["relocate", "relocate_return", "no_turn", "blocked_door"]
 OOD_FAMILIES = ["multi_relocate", "no_turn", "blocked_door", "relocate_return"]
+HARD_FAMILIES = ["blocked_relocate", "multi_relocate", "no_turn", "relocate_return"]
 HEADINGS = ["north", "east", "south", "west"]
 T = 0.15            # wall thickness
 RES = 0.05          # occupancy resolution
@@ -48,7 +50,7 @@ MARGIN = 1.8        # solid margin around the rooms (alcoves are carved into it)
 APPROACH = 0.55     # distance of approach / mouth waypoints from the wall
 NARROW_LABEL = 0.95  # edges narrower than this get the optional `narrow` label
 
-SPLIT_SEED = {"train": 1000, "test_id": 20000, "test_ood": 40000}
+SPLIT_SEED = {"train": 1000, "test_id": 20000, "test_ood": 40000, "test_hard": 60000}
 
 
 class Retry(Exception):
@@ -60,6 +62,8 @@ class GenConfig:
     min_rooms: int = 3
     max_rooms: int = 5
     narrow_door_p: float = 0.35
+    door_p: float = 0.45
+    n_floor_regions: tuple[int, int] = (1, 2)
     n_spots: tuple[int, int] = (3, 5)
     n_zones: tuple[int, int] = (1, 2)
     n_alcoves: tuple[int, int] = (1, 2)
@@ -252,8 +256,12 @@ def _build_geometry(rng, cfg, seed, idx, family, split="custom") -> Layout:
         grid_choices = [(3, 1), (2, 2), (3, 2)]
     G, H = rng.choice(grid_choices)
     n_rooms = rng.randint(min(cfg.min_rooms, G * H), min(cfg.max_rooms, G * H))
-    cw = [rng.uniform(3.6, 4.6) for _ in range(G)]
-    rh = [rng.uniform(3.4, 4.2) for _ in range(H)]
+    if split == "test_hard":
+        cw = [rng.uniform(4.1, 4.8) for _ in range(G)]
+        rh = [rng.uniform(3.9, 4.5) for _ in range(H)]
+    else:
+        cw = [rng.uniform(3.6, 4.6) for _ in range(G)]
+        rh = [rng.uniform(3.4, 4.2) for _ in range(H)]
     xs = [MARGIN + sum(cw[:c]) + c * T for c in range(G)]
     ys = [MARGIN + sum(rh[:r]) + r * T for r in range(H)]
     x_max = 2 * MARGIN + sum(cw) + (G - 1) * T
@@ -322,9 +330,97 @@ def _build_geometry(rng, cfg, seed, idx, family, split="custom") -> Layout:
     n_alc = rng.randint(*cfg.n_alcoves)
     alcoves = []
     for k, (room, side) in enumerate(exterior[:n_alc]):
-        alc, aw = _make_alcove(rng, k, room, side, tight=(family == "no_turn" and k == 0))
+        alc, aw = _make_alcove(rng, k, room, side, tight=(family in ("no_turn", "blocked_relocate") and k == 0))
         alcoves.append(alc)
         wps += aw
+
+    # Add physical hinged doors + unlock buttons to *some* wide doorways (not all, and never d0 in blocked_door/blocked_relocate)
+    room_by_name = {r.name: r for r in rooms}
+    wp_by_name = {w.name: w for w in wps}
+    # Compute BFS depth from a random hub room so door buttons prefer the hub-facing side (prevents button deadlocks)
+    hub_room = rng.choice(rooms).name
+    room_adj: dict[str, list[str]] = {r.name: [] for r in rooms}
+    for d in doors:
+        room_adj[d.room_a].append(d.room_b)
+        room_adj[d.room_b].append(d.room_a)
+    room_depth: dict[str, int] = {hub_room: 0}
+    dq = deque([hub_room])
+    while dq:
+        u = dq.popleft()
+        for v in room_adj[u]:
+            if v not in room_depth:
+                room_depth[v] = room_depth[u] + 1
+                dq.append(v)
+
+    min_door_w = max(0.84, cfg.robot.width + 2.0 * cfg.robot.margin + 0.30)
+    for d_idx, d in enumerate(doors):
+        if family in ("blocked_door", "blocked_relocate") and d_idx == 0:
+            continue
+        if d.width < min_door_w or rng.random() >= cfg.door_p:
+            continue
+        da = room_depth.get(d.room_a, 99)
+        db = room_depth.get(d.room_b, 99)
+        side_choices = [0, 1] if da <= db else [1, 0]
+        placed_btn = False
+        for s_idx in side_choices:
+            side_room = room_by_name[d.room_a if s_idx == 0 else d.room_b]
+            ap_wp = wp_by_name[f"{d.name}_a" if s_idx == 0 else f"{d.name}_b"]
+            lat_opts = [0.85, -0.85]
+            rng.shuffle(lat_opts)
+            for lat in lat_opts:
+                if d.axis == "x":
+                    bx, by = ap_wp.x, ap_wp.y + lat
+                    if not (side_room.y + 0.65 <= by <= side_room.y + side_room.h - 0.65):
+                        continue
+                    wall_side = "east" if s_idx == 0 else "west"
+                    if any(
+                        a.room == side_room.name and a.side == wall_side and (a.gap.y - 0.45 <= by <= a.gap.y + a.gap.h + 0.45)
+                        for a in alcoves
+                    ):
+                        continue
+                    wall_x = d.x if s_idx == 0 else d.x + T
+                    btn_x = wall_x - 0.04 if s_idx == 0 else wall_x + 0.04
+                    btn_y = by
+                    btn_heading = "east" if s_idx == 0 else "west"
+                else:
+                    bx, by = ap_wp.x + lat, ap_wp.y
+                    if not (side_room.x + 0.65 <= bx <= side_room.x + side_room.w - 0.65):
+                        continue
+                    wall_side = "north" if s_idx == 0 else "south"
+                    if any(
+                        a.room == side_room.name and a.side == wall_side and (a.gap.x - 0.45 <= bx <= a.gap.x + a.gap.w + 0.45)
+                        for a in alcoves
+                    ):
+                        continue
+                    wall_y = d.y if s_idx == 0 else d.y + T
+                    btn_x = bx
+                    btn_y = wall_y - 0.04 if s_idx == 0 else wall_y + 0.04
+                    btn_heading = "north" if s_idx == 0 else "south"
+                if any(math.hypot(bx - w.x, by - w.y) < 0.70 for w in wps):
+                    continue
+                btn_wp = Waypoint(
+                    name=f"{d.name}_btn",
+                    kind="button",
+                    x=bx,
+                    y=by,
+                    room=side_room.name,
+                    feature=d.name,
+                )
+                wps.append(btn_wp)
+                wp_by_name[btn_wp.name] = btn_wp
+                d.has_door = True
+                d.locked = True
+                d.button_wp = btn_wp.name
+                d.button_heading = btn_heading
+                d.button_pose = Pose(
+                    x=round(btn_x, 3),
+                    y=round(btn_y, 3),
+                    theta=float(HEADING_ANGLE[btn_heading]),
+                )
+                placed_btn = True
+                break
+            if placed_btn:
+                break
 
     taken = [(w.x, w.y) for w in wps]
     zones = []
@@ -341,6 +437,38 @@ def _build_geometry(rng, cfg, seed, idx, family, split="custom") -> Layout:
         if p:
             wps.append(Waypoint(name=f"s{k}", kind="spot", x=p[0], y=p[1], room=room.name))
             taken.append(p)
+
+    # Surface Zones (FloorRegion): sub-rectangles inside rooms with low-friction ice or high-friction carpet
+    floor_regions: list[FloorRegion] = []
+    n_fr = rng.randint(*cfg.n_floor_regions) if cfg.n_floor_regions[1] > 0 else 0
+    cand_rooms = list(rooms)
+    rng.shuffle(cand_rooms)
+    for fr_idx, r in enumerate(cand_rooms[:n_fr]):
+        surface = "ice" if (fr_idx % 2 == 0 and rng.random() < 0.65) or rng.random() < 0.5 else "carpet"
+        mu_floor = round(rng.uniform(0.020, 0.036), 3) if surface == "ice" else round(rng.uniform(2.8, 3.6), 2)
+        anchor_kinds = ("room-center", "door-approach", "spot", "zone") if surface == "ice" else ("spot", "zone", "room-center")
+        room_anchors = [w for w in wps if w.room == r.name and w.kind in anchor_kinds]
+        anchor = rng.choice(room_anchors) if room_anchors else None
+        ax, ay = (anchor.x, anchor.y) if anchor else r.center
+        fw = rng.uniform(2.0, 2.8) if surface == "ice" else rng.uniform(1.15, 1.55)
+        fh = rng.uniform(2.0, 2.8) if surface == "ice" else rng.uniform(1.15, 1.55)
+        x0 = max(r.x + 0.10, min(r.x + r.w - 0.10 - fw, ax - 0.5 * fw))
+        y0 = max(r.y + 0.10, min(r.y + r.h - 0.10 - fh, ay - 0.5 * fh))
+        x1 = min(r.x + r.w - 0.10, x0 + fw)
+        y1 = min(r.y + r.h - 0.10, y0 + fh)
+        if x1 - x0 >= 0.8 and y1 - y0 >= 0.8:
+            floor_regions.append(
+                FloorRegion(
+                    name=f"fr{len(floor_regions)}",
+                    room=r.name,
+                    surface=surface,
+                    mu_floor=mu_floor,
+                    x=round(x0, 3),
+                    y=round(y0, 3),
+                    w=round(x1 - x0, 3),
+                    h=round(y1 - y0, 3),
+                )
+            )
 
     for w in wps:                                            # plain floats, 3-decimal positions
         w.x, w.y = round(float(w.x), 3), round(float(w.y), 3)
@@ -359,6 +487,7 @@ def _build_geometry(rng, cfg, seed, idx, family, split="custom") -> Layout:
         doorways=doors,
         alcoves=alcoves,
         zones=zones,
+        floor_regions=floor_regions,
         walls=_walls(rooms, cell_of, cells, doors, alcoves),
         waypoints=wps,
         n_rooms=len(rooms),
@@ -478,21 +607,28 @@ def _make_box(
     along=None,
     max_size=0.54,
     max_mass=6.8,
+    min_mass=0.8,
+    max_push_force: float | None = None,
 ):
     lo, hi = 0.30, max(0.32, min(0.54, max_size))
     sx, sy = round(rng.uniform(lo, hi), 2), round(rng.uniform(lo, hi), 2)
     if across is not None:                                   # wedged box: blocks doorway cleanly
         sx, sy = (along, across) if door_axis == "x" else (across, along)
-    mass = round(rng.uniform(0.8, max(1.2, max_mass)), 1)
+    hi_mass = max(min_mass + 0.3, max_mass)
+    mass = round(rng.uniform(min_mass, hi_mass), 1)
     if mass >= 3.5:
-        # Heavy crates are sturdy & non-slippery so pusher-class robots (Config B) can push them
-        # while lifter-class robots (Config A) must grasp them when mu*m*g > 30 N.
-        max_mu = min(0.72, max(0.40, 45.0 / (mass * 9.81)))
-        mu = round(rng.uniform(0.38, max_mu), 2)
+        # Heavy crates are sturdy & non-slippery so pushing succeeds within robot push_force_cap
+        # while forcing non-graspable crates to be pushed instead of lifted.
+        push_cap = max_push_force if max_push_force is not None else 45.0
+        max_mu = min(0.72, max(0.36, (0.65 * push_cap) / (mass * 9.81)))
+        min_mu = min(0.38, max_mu)
+        mu = round(rng.uniform(min_mu, max_mu), 2)
         fragile = False
+        fragile_max_force = None
     else:
         mu = round(rng.uniform(0.22, 0.72), 2)
-        fragile = rng.random() < 0.28
+        fragile = rng.random() < 0.32
+        fragile_max_force = round(rng.uniform(3.5, 5.5), 1) if fragile else None
     return BoxState(
         name=name,
         pose=Pose(x=wp.x, y=wp.y, theta=0.0),
@@ -501,6 +637,7 @@ def _make_box(
         mass=mass,
         mu=mu,
         fragile=fragile,
+        fragile_max_force=fragile_max_force,
     )
 
 
@@ -515,7 +652,27 @@ def _assign_task(rng, layout, family):
     obj_pool, dest_pool = pick("spot", "alcove", "room-center"), pick("zone", "room-center", "spot", "alcove")
     if not starts or not obj_pool:
         raise Retry
-    robot_wp = rng.choice(starts)
+
+    def _reach_with_doors(start_wp: str) -> dict[str, int]:
+        locked_mids = {f"{d.name}_m" for d in layout.doorways if d.has_door}
+        r = _bfs(adj, start_wp, banned=locked_mids)
+        changed = True
+        while changed and locked_mids:
+            changed = False
+            for d in layout.doorways:
+                mid = f"{d.name}_m"
+                if d.has_door and mid in locked_mids and d.button_wp in r:
+                    locked_mids.remove(mid)
+                    changed = True
+            if changed:
+                r = _bfs(adj, start_wp, banned=locked_mids)
+        return r
+
+    # Prefer starts that can unlock all (or the most) locked doors
+    reach_by_start = {s: _reach_with_doors(s) for s in starts}
+    best_r_count = max(len(r) for r in reach_by_start.values())
+    good_starts = [s for s in starts if len(reach_by_start[s]) == best_r_count]
+    robot_wp = rng.choice(good_starts)
     heading = rng.choice(HEADINGS)
     boxes, goal = [], []
 
@@ -537,13 +694,50 @@ def _assign_task(rng, layout, family):
         bn = _max_bottleneck_width(layout, src, dst)
         return max(0.32, min(max_box_at(src), max_box_at(dst), bn - 0.12))
 
-    def box_mass_cap(src: str, dst: str) -> float:
+    carpet_wps = {
+        w.name
+        for w in layout.waypoints
+        if (fr := layout.surface_at(w.x, w.y)) is not None and fr.surface == "carpet"
+    }
+    non_carpet_adj: dict[str, list[str]] = {n: [] for n in names}
+    for e in layout.edges:
+        wa, wb = layout.waypoint(e.a), layout.waypoint(e.b)
+        hits_carpet = any(
+            (fr := layout.surface_at(wa.x + (i / 8.0) * (wb.x - wa.x), wa.y + (i / 8.0) * (wb.y - wa.y))) is not None
+            and fr.surface == "carpet"
+            for i in range(9)
+        )
+        if not hits_carpet:
+            non_carpet_adj[e.a].append(e.b)
+            non_carpet_adj[e.b].append(e.a)
+
+    def touches_carpet(src: str, dst: str) -> bool:
+        if src in carpet_wps or dst in carpet_wps:
+            return True
+        # Also if every path from src to dst passes through a carpet waypoint or edge
+        return dst not in _bfs(non_carpet_adj, src, banned=carpet_wps)
+
+    hard = layout.split == "test_hard"
+    rb = layout.robot
+
+    def box_mass_bounds(src: str, dst: str) -> tuple[float, float]:
+        # Returns (min_mass, max_mass) guaranteeing solvability.
+        # Carpet stalls pushing completely, so box must be graspable (<= 3.4 kg) and >= 2.2 kg
+        # so even Config B (48 N) cannot push across carpet.
+        if touches_carpet(src, dst):
+            return (2.2, 3.4)
         # Dead-end alcoves require pulling out (grasp), so keep mass liftable by both Config A and B.
         # Also if src is a spot very close to a wall (< 1.15 m clearance), keep mass liftable
         # because a longer-arm pusher (Config B) cannot fit behind the box against the wall.
         if kind[src] == "alcove" or kind[dst] == "alcove":
-            return 3.4
+            return (0.8, 3.4)
+        # Ice patches require grasping or gentle-push (low force), so keep ice paths liftable unless heavy push-gentle is light enough.
+        on_ice_end = any(
+            (fr := layout.surface_at(layout.waypoint(w).x, layout.waypoint(w).y)) is not None and fr.surface == "ice"
+            for w in (src, dst)
+        )
         w_src = layout.waypoint(src)
+        wall_dist = 9.9
         if w_src.room:
             rm = layout.room(w_src.room)
             wall_dist = min(
@@ -552,33 +746,47 @@ def _assign_task(rng, layout, family):
                 w_src.y - rm.y,
                 (rm.y + rm.h) - w_src.y,
             )
-            if wall_dist < 1.15:
-                return 3.4
-        return 6.8
+        if wall_dist < 1.08:
+            return (0.8, 3.4)
+        # When robot's push capacity comfortably exceeds grasp capacity (e.g. Config B in train/test_hard),
+        # sample unconstrained relocations above max_grasp_mass yet easily pushable, forcing push vs grasp.
+        p_heavy = 0.75 if hard else (0.55 if (layout.split == "train" and rb.max_grasp_mass <= 3.6) else 0.0)
+        if not on_ice_end and p_heavy > 0 and rng.random() < p_heavy:
+            lo_heavy = round(max(rb.max_grasp_mass + 0.3, 3.8), 1)
+            hi_heavy = round(min(4.6, (0.45 * rb.max_push_force) / (0.36 * 9.81)), 1)
+            if hi_heavy >= lo_heavy + 0.3:
+                return (lo_heavy, hi_heavy)
+        if on_ice_end:
+            return (0.8, 3.4)
+        return (0.8, 6.8)
 
     if family in ("relocate", "relocate_return"):
         src = rng.choice(obj_pool)
         if family == "relocate_return":
-            # Avoid trapping the robot behind the dropped box on a cut-vertex between src and robot_wp
+            # Avoid trapping the robot behind the dropped box on a cut-vertex between src and robot_wp,
+            # and avoid placing the box directly on top of the robot's return waypoint `robot_wp`.
             safe_dests = [
                 d
                 for d in dest_pool
-                if d != src
+                if d not in (src, robot_wp)
                 and dist[src].get(d, -1) >= 3
-                and (d == robot_wp or len(adj[d]) <= 1 or robot_wp in _bfs(adj, src, banned={d}))
+                and (len(adj[d]) <= 1 or robot_wp in _bfs(adj, src, banned={d}))
             ]
             if not safe_dests:
                 raise Retry
             dst = rng.choice(safe_dests)
         else:
             dst = far_dest(src, {src}, 3)
+        mn_m, mx_m = box_mass_bounds(src, dst)
         boxes.append(
             _make_box(
                 rng,
                 "box0",
                 layout.waypoint(src),
                 max_size=box_size_cap(src, dst),
-                max_mass=box_mass_cap(src, dst),
+                max_mass=mx_m,
+                min_mass=mn_m,
+                max_push_force=rb.max_push_force,
             )
         )
         goal.append(GoalAtom(kind="box_at", waypoint=dst, object="box0"))
@@ -606,13 +814,16 @@ def _assign_task(rng, layout, family):
             dst = rng.choice(safe_d) if safe_d else far_dest(src, used | {g.waypoint for g in goal}, 2)
             used.add(dst)
             pairs.append((src, dst))
+            mn_m, mx_m = box_mass_bounds(src, dst)
             boxes.append(
                 _make_box(
                     rng,
                     f"box{i}",
                     layout.waypoint(src),
                     max_size=box_size_cap(src, dst),
-                    max_mass=box_mass_cap(src, dst),
+                    max_mass=mx_m,
+                    min_mass=mn_m,
+                    max_push_force=rb.max_push_force,
                 )
             )
             goal.append(GoalAtom(kind="box_at", waypoint=dst, object=f"box{i}"))
@@ -632,23 +843,32 @@ def _assign_task(rng, layout, family):
             raise Retry
         other = rng.choice(others)
         src, dst = (alc, other) if rng.random() < 0.5 else (other, alc)     # fetch out of / deposit into
+        mn_m, mx_m = box_mass_bounds(src, dst)
         boxes.append(
             _make_box(
                 rng,
                 "box0",
                 layout.waypoint(src),
                 max_size=box_size_cap(src, dst),
-                max_mass=box_mass_cap(src, dst),
+                max_mass=mx_m,
+                min_mass=mn_m,
+                max_push_force=rb.max_push_force,
             )
         )
         goal.append(GoalAtom(kind="box_at", waypoint=dst, object="box0"))
     elif family == "blocked_door":
-        door = rng.choice(layout.doorways)
+        open_doors = [d for d in layout.doorways if not d.has_door]
+        if not open_doors:
+            raise Retry
+        door = rng.choice(open_doors)
         a_c, b_c = f"{door.room_a}_c", f"{door.room_b}_c"
         robot_wp, goal_wp = (a_c, b_c) if rng.random() < 0.5 else (b_c, a_c)
         if robot_wp in nt:
             raise Retry
         door_wp = layout.waypoint(f"{door.name}_m")
+        park_wps = [w.name for w in layout.waypoints if w.kind in ("spot", "zone") and w.name != goal_wp]
+        push_park_ok = any(p in _bfs(non_carpet_adj, door_wp.name, banned=carpet_wps) for p in park_wps)
+        max_m_blk = 3.4 if (not push_park_ok or f"{door.name}_a" in carpet_wps or f"{door.name}_b" in carpet_wps) else 6.8
         box = _make_box(
             rng,
             "box0",
@@ -656,20 +876,139 @@ def _assign_task(rng, layout, family):
             across=round(max(0.42, door.width - 0.18), 2),
             door_axis=door.axis,
             along=round(rng.uniform(0.30, 0.42), 2),
+            max_mass=max_m_blk,
+            max_push_force=rb.max_push_force,
         )
         box.blocking = door.name
         boxes.append(box)
         goal.append(GoalAtom(kind="robot_at", waypoint=goal_wp))
+    elif family == "blocked_relocate":
+        # Combined navigation + manipulation: clear a doorway blocker AND relocate a second box across rooms.
+        open_doors = [d for d in layout.doorways if not d.has_door]
+        if not open_doors:
+            raise Retry
+        door = rng.choice(open_doors)
+        door_wp = layout.waypoint(f"{door.name}_m")
+        start_side = door.room_a if rng.random() < 0.5 else door.room_b
+        other_side = door.room_b if start_side == door.room_a else door.room_a
+        cand_starts = [
+            w.name
+            for w in layout.waypoints
+            if w.room == start_side and w.kind in ("room-center", "spot", "zone") and w.name not in nt
+        ]
+        if not cand_starts:
+            raise Retry
+        robot_wp = rng.choice(cand_starts)
+        reach_pre = _bfs(adj, robot_wp, banned={door_wp.name})
+        leaf_park = [
+            w.name
+            for w in layout.waypoints
+            if w.kind in ("spot", "zone") and w.name in reach_pre and len(adj[w.name]) <= 1 and w.name != robot_wp
+        ]
+        if not leaf_park:
+            raise Retry
+        # Place goal box on the far side or require crossing the blocked doorway to reach destination
+        far_srcs = [
+            n
+            for n in obj_pool
+            if n not in leaf_park and n != robot_wp and n != door_wp.name and n not in reach_pre
+        ]
+        near_srcs = [
+            n
+            for n in obj_pool
+            if n not in leaf_park and n != robot_wp and n != door_wp.name and n in reach_pre and len(adj[n]) <= 1
+        ]
+        if far_srcs:
+            src = rng.choice(far_srcs)
+            dst_cands = [
+                d
+                for d in dest_pool
+                if d not in (src, robot_wp, door_wp.name, *leaf_park)
+                and dist[src].get(d, -1) >= 3
+                and len(adj[d]) <= 1
+            ] or [
+                d for d in dest_pool if d not in (src, robot_wp, door_wp.name, *leaf_park) and dist[src].get(d, -1) >= 2
+            ]
+        elif near_srcs:
+            src = rng.choice(near_srcs)
+            dst_cands = [
+                d
+                for d in dest_pool
+                if d not in (src, robot_wp, door_wp.name, *leaf_park)
+                and d not in reach_pre
+                and dist[src].get(d, -1) >= 3
+            ]
+        else:
+            raise Retry
+        if not dst_cands:
+            raise Retry
+        dst = rng.choice(dst_cands)
+
+        push_park_ok = any(p in _bfs(non_carpet_adj, door_wp.name, banned=carpet_wps) for p in leaf_park)
+        blk_carpet_blocked = not push_park_ok or f"{door.name}_a" in carpet_wps or f"{door.name}_b" in carpet_wps
+        # Doorway blockers must be graspable under Config B because pushing cannot approach from behind the blocked doorway
+        max_m_blk = 3.4 if (blk_carpet_blocked or rb.max_grasp_mass <= 3.6) else 6.8
+        blocker = _make_box(
+            rng,
+            "box0",
+            door_wp,
+            across=round(max(0.42, door.width - 0.18), 2),
+            door_axis=door.axis,
+            along=round(rng.uniform(0.30, 0.42), 2),
+            min_mass=0.8,
+            max_mass=max_m_blk,
+            max_push_force=rb.max_push_force,
+        )
+        blocker.blocking = door.name
+        boxes.append(blocker)
+
+        mn_m, mx_m = box_mass_bounds(src, dst)
+        goal_box = _make_box(
+            rng,
+            "box1",
+            layout.waypoint(src),
+            max_size=box_size_cap(src, dst),
+            max_mass=mx_m,
+            min_mass=mn_m,
+            max_push_force=rb.max_push_force,
+        )
+        boxes.append(goal_box)
+        goal.append(GoalAtom(kind="box_at", waypoint=dst, object="box1"))
+        if rng.random() < 0.5 and (len(adj[dst]) <= 1 or robot_wp in _bfs(adj, src, banned={dst})):
+            goal.append(GoalAtom(kind="robot_at", waypoint=robot_wp))
     else:
         raise ValueError(family)
 
-    reach = dist[robot_wp]
-    for b in boxes:
-        wp = min(layout.waypoints, key=lambda w: math.hypot(w.x - b.pose.x, w.y - b.pose.y)).name
+    reach = _reach_with_doors(robot_wp)
+    box_wps = [
+        min(layout.waypoints, key=lambda w: math.hypot(w.x - b.pose.x, w.y - b.pose.y)).name
+        for b in boxes
+    ]
+    for wp in box_wps:
         if wp not in reach:
             raise Retry
     if any(g.waypoint not in reach for g in goal):
         raise Retry
+    # For non-blocker tasks, ensure initial boxes don't sit on a corridor blocking a locked door's button
+    if family not in ("blocked_door", "blocked_relocate") and any(d.has_door for d in layout.doorways):
+        box_wp_set = set(box_wps)
+        locked_mids = {f"{d.name}_m" for d in layout.doorways if d.has_door}
+        r_nb = _bfs(adj, robot_wp, banned=locked_mids | box_wp_set)
+        changed = True
+        while changed and locked_mids:
+            changed = False
+            for d in layout.doorways:
+                mid = f"{d.name}_m"
+                if d.has_door and mid in locked_mids and d.button_wp in r_nb:
+                    locked_mids.remove(mid)
+                    changed = True
+            if changed:
+                r_nb = _bfs(adj, robot_wp, banned=locked_mids | box_wp_set)
+        for d in layout.doorways:
+            if d.has_door and d.button_wp and f"{d.name}_m" in locked_mids:
+                # If this door wasn't unlocked without crossing a box, check if all boxes+goals are already reachable without it
+                if any(wp not in r_nb for wp in box_wp_set) or any(g.waypoint not in r_nb for g in goal):
+                    raise Retry
     layout.state = SceneState(
         robot=Pose(
             x=layout.waypoint(robot_wp).x,
@@ -718,8 +1057,23 @@ def split_config(split: str, robot: RobotSpec | None = None) -> tuple[GenConfig,
         )
     if split == "test_ood":
         return (
-            GenConfig(min_rooms=4, max_rooms=5, narrow_door_p=0.40, max_hops=1, robot=rb),
+            GenConfig(min_rooms=4, max_rooms=5, narrow_door_p=0.40, n_floor_regions=(1, 3), max_hops=1, robot=rb),
             list(OOD_FAMILIES),
+            SPLIT_SEED[split],
+        )
+    if split == "test_hard":
+        return (
+            GenConfig(
+                min_rooms=4,
+                max_rooms=6,
+                narrow_door_p=0.50,
+                door_p=0.68,
+                n_floor_regions=(1, 3),
+                n_alcoves=(2, 3),
+                max_hops=1,
+                robot=rb,
+            ),
+            list(HARD_FAMILIES),
             SPLIT_SEED[split],
         )
     raise ValueError(f"unknown split {split!r}")
@@ -731,11 +1085,13 @@ def load_split(
     *,
     robot: RobotSpec | None = None,
     families: list[str] | None = None,
+    seed: int | None = None,
 ) -> list[Layout]:
     cfg, default_fams, base_seed = split_config(split, robot=robot)
+    use_seed = base_seed if seed is None else seed
     fams = families or default_fams
     layouts: list[Layout] = []
     for i in range(n):
         fam = fams[i % len(fams)]
-        layouts.append(generate_layout(i, base_seed, fam, cfg, split=split))
+        layouts.append(generate_layout(i, use_seed, fam, cfg, split=split))
     return layouts

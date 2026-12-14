@@ -34,15 +34,17 @@ from sim.config import SimConfig
 from sim.verifier import RolloutResult, verify_plan_mujoco
 
 REPAIR_PRIORITY: dict[str, int] = {
-    "grasp_too_heavy": 0,
-    "box_collision": 1,
-    "wall_collision": 2,
-    "doorway_collision": 3,
-    "fragile_damage": 4,
-    "slip_drift": 5,
-    "push_force_exceeded": 6,
-    "infeasible_dynamics": 7,
-    "arm_collision": 8,
+    "door_locked": 0,
+    "door_closed": 1,
+    "fragile_damage": 2,
+    "slip_drift": 3,
+    "push_force_exceeded": 4,
+    "grasp_too_heavy": 5,
+    "box_collision": 6,
+    "wall_collision": 7,
+    "doorway_collision": 8,
+    "infeasible_dynamics": 9,
+    "arm_collision": 10,
 }
 
 
@@ -238,8 +240,9 @@ def generate_hierarchical_dataset(
     robot: RobotSpec | None = None,
     sim_cfg: SimConfig | None = None,
     families: list[str] | None = None,
+    fewshot: bool = True,
     turn1_repeat: int = 2,
-    max_repairs_per_layout: int = 1,
+    max_repairs_per_layout: int = 2,
     progress_every: int = 20,
 ) -> dict:
     """Generate MuJoCo-verified hierarchical CoT SFT (balanced Turn-1 + Turn-2 repair) and DPO datasets."""
@@ -264,7 +267,7 @@ def generate_hierarchical_dataset(
 
     with out_path.open("w") as f_lab, sft_path.open("w") as f_sft, dpo_path.open("w") as f_dpo:
         for idx, lay in enumerate(layouts):
-            sys_p, user_msgs = build_hier_messages(lay, fewshot=False)
+            sys_p, user_msgs = build_hier_messages(lay, fewshot=fewshot)
             prompt_msgs = [{"role": "system", "content": sys_p}, *user_msgs]
 
             feas: list[tuple[float, str, list[list[str]]]] = []
@@ -290,7 +293,7 @@ def generate_hierarchical_dataset(
                 )
                 if res.success:
                     feas.append((res.total_cost, ctag, mp))
-                elif res.pddl_valid and res.failure_reason:
+                elif res.failure_reason and (res.pddl_valid or res.failure_reason in ("door_locked", "door_closed")):
                     rejs.append((ctag, mp, res))
 
             if feas:
@@ -313,6 +316,7 @@ def generate_hierarchical_dataset(
                     n_turn1 += 1
 
                 rejs.sort(key=lambda x: REPAIR_PRIORITY.get(x[2].failure_reason or "", 99))
+                wrote_t1_dpo = False
                 if rejs:
                     _, dpo_bad_mp, dpo_bad_res = rejs[0]
                     dpo_bad_cot = macro_plan_to_cot(lay, dpo_bad_mp)
@@ -321,6 +325,7 @@ def generate_hierarchical_dataset(
                             {
                                 "id": lay.id,
                                 "family": lay.family,
+                                "turn": 1,
                                 "rejected_reason": dpo_bad_res.failure_reason,
                                 "prompt": prompt_msgs,
                                 "chosen": [{"role": "assistant", "content": chosen_cot}],
@@ -330,27 +335,25 @@ def generate_hierarchical_dataset(
                         + "\n"
                     )
                     n_dpo += 1
+                    wrote_t1_dpo = True
 
-                used_reasons: set[str] = set()
-                added = 0
-                for rtag, bad_mp, bad_res in rejs:
-                    if added >= max_repairs_per_layout:
-                        break
-                    if bad_mp == best_mp:
-                        continue
-                    reason = bad_res.failure_reason or "physics_fail"
-                    if reason in used_reasons:
-                        continue
-                    used_reasons.add(reason)
+                def _emit_turn2(rtag: str, bad_mp: list[list[str]], bad_res: RolloutResult, reason: str, *, emit_t1_dpo: bool = False, emit_t2_dpo: bool = False) -> tuple[bool, bool]:
+                    nonlocal n_turn2, n_dpo
                     bad_cot = macro_plan_to_cot(lay, bad_mp)
                     macro_txt = "\n".join("(" + " ".join(s) + ")" for s in bad_mp)
                     fb = f"Failed macro plan:\n{macro_txt}\n{bad_res.feedback_text()}"
                     sys_r, repair_msgs = build_hier_messages(
                         lay,
                         history=[{"response": bad_cot, "feedback": fb}],
-                        fewshot=False,
+                        fewshot=fewshot,
                     )
-                    fix_cot = repair_plan_to_cot(lay, reason, best_mp, cost=best_cost)
+                    fix_cot = repair_plan_to_cot(
+                        lay,
+                        reason,
+                        best_mp,
+                        cost=best_cost,
+                        feedback_msg=bad_res.message,
+                    )
                     f_sft.write(
                         json.dumps(
                             {
@@ -371,45 +374,74 @@ def generate_hierarchical_dataset(
                     )
                     repair_reasons[reason] += 1
                     n_turn2 += 1
+                    wrote_1, wrote_2 = False, False
+                    if emit_t1_dpo:
+                        f_dpo.write(
+                            json.dumps(
+                                {
+                                    "id": lay.id,
+                                    "family": lay.family,
+                                    "turn": 1,
+                                    "rejected_reason": reason,
+                                    "prompt": prompt_msgs,
+                                    "chosen": [{"role": "assistant", "content": chosen_cot}],
+                                    "rejected": [{"role": "assistant", "content": bad_cot}],
+                                }
+                            )
+                            + "\n"
+                        )
+                        n_dpo += 1
+                        wrote_1 = True
+                    elif emit_t2_dpo:
+                        f_dpo.write(
+                            json.dumps(
+                                {
+                                    "id": lay.id,
+                                    "family": lay.family,
+                                    "turn": 2,
+                                    "rejected_reason": f"repeat_{reason}",
+                                    "prompt": [{"role": "system", "content": sys_r}, *repair_msgs],
+                                    "chosen": [{"role": "assistant", "content": fix_cot}],
+                                    "rejected": [{"role": "assistant", "content": bad_cot}],
+                                }
+                            )
+                            + "\n"
+                        )
+                        n_dpo += 1
+                        wrote_2 = True
+                    return wrote_1, wrote_2
+
+                used_reasons: set[str] = set()
+                added = 0
+                wrote_t2_dpo = False
+                for rtag, bad_mp, bad_res in rejs:
+                    if added >= max_repairs_per_layout:
+                        break
+                    if bad_mp == best_mp:
+                        continue
+                    reason = bad_res.failure_reason or "physics_fail"
+                    if reason in used_reasons:
+                        continue
+                    used_reasons.add(reason)
+                    _, w2 = _emit_turn2(rtag, bad_mp, bad_res, reason, emit_t2_dpo=not wrote_t2_dpo)
+                    wrote_t2_dpo = wrote_t2_dpo or w2
                     added += 1
 
                 # Also synthesize a real `goal_not_reached` Turn-2 repair on multi-skill ID layouts
                 # (zero OOD leakage: teaches the model to read unsatisfied goal atoms and append missing skills).
                 if len(best_mp) >= 2:
                     n_multi_seen += 1
-                if len(best_mp) >= 2 and (n_multi_seen % 2 == 1):
                     trunc_mp = best_mp[:-1]
                     trunc_res = verify_macro_plan(lay, trunc_mp, sim_cfg)
                     if not trunc_res.success and trunc_res.failure_reason == "goal_not_reached":
-                        bad_cot = macro_plan_to_cot(lay, trunc_mp)
-                        macro_txt = "\n".join("(" + " ".join(s) + ")" for s in trunc_mp)
-                        fb = f"Failed macro plan:\n{macro_txt}\n{trunc_res.feedback_text()}"
-                        sys_r, repair_msgs = build_hier_messages(
-                            lay,
-                            history=[{"response": bad_cot, "feedback": fb}],
-                            fewshot=False,
+                        _emit_turn2(
+                            "trunc",
+                            trunc_mp,
+                            trunc_res,
+                            "goal_not_reached",
+                            emit_t1_dpo=not wrote_t1_dpo,
+                            emit_t2_dpo=not wrote_t2_dpo,
                         )
-                        fix_cot = repair_plan_to_cot(lay, "goal_not_reached", best_mp, cost=best_cost)
-                        f_sft.write(
-                            json.dumps(
-                                {
-                                    "id": lay.id,
-                                    "family": lay.family,
-                                    "turn": 2,
-                                    "failed_reason": "goal_not_reached",
-                                    "tag": f"trunc->{best_tag}",
-                                    "cost": round(best_cost, 4),
-                                    "messages": [
-                                        {"role": "system", "content": sys_r},
-                                        *repair_msgs,
-                                        {"role": "assistant", "content": fix_cot},
-                                    ],
-                                }
-                            )
-                            + "\n"
-                        )
-                        repair_reasons["goal_not_reached"] += 1
-                        n_turn2 += 1
 
             if progress_every > 0 and ((idx + 1) % progress_every == 0 or idx + 1 == len(layouts)):
                 print(
@@ -421,6 +453,7 @@ def generate_hierarchical_dataset(
     summary = {
         "mode": "hierarchical",
         "split": split,
+        "fewshot": fewshot,
         "layouts": len(layouts),
         "labeled_plans": n_labeled,
         "feasible_layouts": n_feasible,

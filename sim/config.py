@@ -18,6 +18,7 @@ class SimConfig(BaseModel):
     wall_force_tol: float = 4.0            # N: real contact force threshold on walls
     box_collision_force_tol: float = 5.0   # N: unintended collision force on non-target boxes
     fragile_push_force_tol: float = 4.0    # N: pushing a fragile box above this damages it
+    fragile_lift_force_tol: float = 5.5    # N: excess dynamic/clamp force on fragile lift/carry
     slip_mu_threshold: float = 0.35        # slippery threshold for non-prehensile push instability
     effort_weight: float = 0.02
     record_fps: int = 18

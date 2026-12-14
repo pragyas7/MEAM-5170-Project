@@ -14,7 +14,8 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 Heading = Literal["north", "east", "south", "west"]
-WpKind = Literal["room-center", "door-approach", "door-mid", "alcove-mouth", "alcove", "spot", "zone"]
+WpKind = Literal["room-center", "door-approach", "door-mid", "alcove-mouth", "alcove", "spot", "zone", "button"]
+SurfaceKind = Literal["ice", "carpet"]
 
 
 class Pose(BaseModel):
@@ -51,6 +52,11 @@ class Doorway(Rect):
     room_b: str                 # east / north side
     axis: Literal["x", "y"]
     width: float                # free span across travel direction (hidden)
+    has_door: bool = False      # physical hinged door panel + unlock button
+    locked: bool = False        # starts locked until button is pressed
+    button_wp: Optional[str] = None
+    button_pose: Optional[Pose] = None
+    button_heading: Optional[Heading] = None
 
     def other(self, room: str) -> str:
         if room == self.room_a:
@@ -73,6 +79,14 @@ class Zone(Rect):
     """Marked drop zone on the floor of a room."""
     name: str
     room: str
+
+
+class FloorRegion(Rect):
+    """Sub-rectangle inside a Room with a distinct surface friction coefficient."""
+    name: str
+    room: str
+    surface: SurfaceKind = "ice"
+    mu_floor: float = 0.04      # hidden surface friction coefficient
 
 
 class Wall(BaseModel):
@@ -102,6 +116,7 @@ class BoxState(BaseModel):
     mass: float                 # hidden
     mu: float                   # hidden
     fragile: bool = False
+    fragile_max_force: Optional[float] = None  # hidden max excess/contact force (N)
     blocking: Optional[str] = None   # doorway this box is wedged in (initial scene only)
 
     @property
@@ -186,6 +201,7 @@ class Layout(BaseModel):
     doorways: list[Doorway] = Field(default_factory=list)
     alcoves: list[Alcove] = Field(default_factory=list)
     zones: list[Zone] = Field(default_factory=list)
+    floor_regions: list[FloorRegion] = Field(default_factory=list)
     walls: list[Wall] = Field(default_factory=list)
     waypoints: list[Waypoint] = Field(default_factory=list)
     edges: list[WpEdge] = Field(default_factory=list)
@@ -226,3 +242,13 @@ class Layout(BaseModel):
             g[e.a].append(e.b)
             g[e.b].append(e.a)
         return g
+
+    def surface_at(self, px: float, py: float) -> FloorRegion | None:
+        for fr in self.floor_regions:
+            if fr.contains(px, py):
+                return fr
+        return None
+
+    def waypoint_surface(self, wp_name: str) -> FloorRegion | None:
+        w = self.waypoint(wp_name)
+        return self.surface_at(w.x, w.y)

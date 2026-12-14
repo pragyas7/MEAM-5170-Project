@@ -34,27 +34,76 @@ class SymObject(BaseModel):
     labels: list[str] = Field(default_factory=list)
 
 
+class SymDoor(BaseModel):
+    name: str
+    room_a: str
+    room_b: str
+    approach_a: str
+    approach_b: str
+    mid_wp: str
+    axis: str
+    has_door: bool = False
+    locked: bool = False
+    button_wp: Optional[str] = None
+    button_heading: Optional[str] = None
+    edges: list[tuple[str, str]] = Field(default_factory=list)
+
+
+class SymFloorRegion(BaseModel):
+    name: str
+    room: str
+    surface: str
+    waypoints: list[str] = Field(default_factory=list)
+
+
 class SymbolicProblem(BaseModel):
     id: str
     waypoints: list[SymWaypoint]
     edges: list[SymEdge]
     no_turn: list[str] = Field(default_factory=list)
     objects: list[SymObject] = Field(default_factory=list)
+    doors: list[SymDoor] = Field(default_factory=list)
+    floor_regions: list[SymFloorRegion] = Field(default_factory=list)
     robot_loc: str
     heading: str
     goal: list[list[str]] = Field(default_factory=list)
     reveal_narrow: bool = False
 
     def render_description(self) -> str:
+        wp_surfaces: dict[str, str] = {}
+        for fr in self.floor_regions:
+            for w in fr.waypoints:
+                wp_surfaces[w] = fr.surface
+
         lines: list[str] = []
         lines.append("Waypoints:")
         for wp in self.waypoints:
-            tag = " [no-turn]" if wp.name in self.no_turn else ""
+            tags: list[str] = []
+            if wp.name in self.no_turn:
+                tags.append("no-turn")
+            if wp.name in wp_surfaces:
+                tags.append(wp_surfaces[wp.name])
+            tag = f" [{' '.join(tags)}]" if tags else ""
             lines.append(f"- {wp.name}: {wp.desc}{tag}")
         lines.append("Edges (undirected; opposite direction also valid):")
         for e in self.edges:
             ntag = " [narrow]" if (self.reveal_narrow and e.narrow) else ""
             lines.append(f"- {e.a} --({e.heading})--> {e.b}{ntag}")
+        if self.doors:
+            locked_doors = [d for d in self.doors if d.has_door]
+            if locked_doors:
+                lines.append("Doors with buttons:")
+                for d in locked_doors:
+                    lines.append(
+                        f"- {d.name} ({d.room_a}--{d.room_b}): locked & closed; "
+                        f"button at {d.button_wp} (face {d.button_heading}), "
+                        f"push open from {d.approach_a} or {d.approach_b}"
+                    )
+        if self.floor_regions:
+            lines.append("Surface zones:")
+            for fr in self.floor_regions:
+                wps_txt = ", ".join(fr.waypoints) if fr.waypoints else "none"
+                lines.append(f"- {fr.name} ({fr.surface} in {fr.room}, waypoints: {wps_txt})")
         if self.no_turn:
             lines.append("No-turn waypoints: " + ", ".join(sorted(self.no_turn)))
         else:
@@ -74,6 +123,7 @@ class SymbolicProblem(BaseModel):
     def render_pddl(self) -> str:
         loc_names = " ".join(w.name for w in self.waypoints)
         obj_names = " ".join(o.name for o in self.objects)
+        door_names = " ".join(d.name for d in self.doors if d.has_door)
         lines: list[str] = [
             f"(define (problem {self.id})",
             "  (:domain mobile-grasp-push)",
@@ -82,6 +132,8 @@ class SymbolicProblem(BaseModel):
         ]
         if obj_names:
             lines.append(f"    {obj_names} - obj")
+        if door_names:
+            lines.append(f"    {door_names} - door")
         lines.append("  )")
         lines.append("  (:init")
         lines.append(f"    (robot-at {self.robot_loc})")
@@ -101,6 +153,25 @@ class SymbolicProblem(BaseModel):
             lines.append(f"    (edge {e.a} {e.b} {e.heading}) (edge {e.b} {e.a} {opp})")
             if self.reveal_narrow and e.narrow:
                 lines.append(f"    (narrow {e.a} {e.b}) (narrow {e.b} {e.a})")
+        for d in self.doors:
+            if not d.has_door:
+                continue
+            if d.locked:
+                lines.append(f"    (door-locked {d.name})")
+            lines.append(f"    (door-closed {d.name})")
+            if d.button_wp and d.button_heading:
+                lines.append(f"    (button-for {d.name} {d.button_wp} {d.button_heading})")
+            ha = "east" if d.axis == "x" else "north"
+            hb = OPPOSITE[ha]
+            lines.append(f"    (door-approach {d.name} {d.approach_a} {ha})")
+            lines.append(f"    (door-approach {d.name} {d.approach_b} {hb})")
+            for u, v in d.edges:
+                lines.append(f"    (door-edge {d.name} {u} {v})")
+                lines.append(f"    (edge-closed {u} {v})")
+        for fr in self.floor_regions:
+            pred = "on-ice" if fr.surface == "ice" else "on-carpet"
+            for wp in fr.waypoints:
+                lines.append(f"    ({pred} {wp})")
         lines.append("  )")
         goal_atoms = " ".join(f"({' '.join(g)})" for g in self.goal)
         if len(self.goal) == 1:
@@ -131,7 +202,23 @@ def _waypoint_desc(layout: Layout, wp) -> str:
         return f"floor spot {wp.name} in room {wp.room}"
     if wp.kind == "zone":
         return f"drop zone {wp.name} in room {wp.room}"
+    if wp.kind == "button":
+        return f"unlock button for door {wp.feature} in room {wp.room}"
     return f"waypoint {wp.name}"
+
+
+def _edge_crosses_door(layout: Layout, a: str, b: str, d_name: str) -> bool:
+    wp_map = {w.name: w for w in layout.waypoints}
+    wa, wb = wp_map[a], wp_map[b]
+    d = layout.doorway(d_name)
+    if wa.feature == d_name and wa.kind == "door-mid":
+        return True
+    if wb.feature == d_name and wb.kind == "door-mid":
+        return True
+    mx, my = d.center
+    if d.axis == "x":
+        return abs(wa.y - my) < 0.1 and abs(wb.y - my) < 0.1 and min(wa.x, wb.x) < mx < max(wa.x, wb.x)
+    return abs(wa.x - mx) < 0.1 and abs(wb.x - mx) < 0.1 and min(wa.y, wb.y) < my < max(wa.y, wb.y)
 
 
 def layout_to_symbolic(
@@ -159,6 +246,40 @@ def layout_to_symbolic(
         )
         for b in layout.state.boxes
     ]
+    doors: list[SymDoor] = []
+    for d in layout.doorways:
+        if not d.has_door:
+            continue
+        d_edges: list[tuple[str, str]] = []
+        for e in layout.edges:
+            if _edge_crosses_door(layout, e.a, e.b, d.name):
+                d_edges.append((e.a, e.b))
+                d_edges.append((e.b, e.a))
+        doors.append(
+            SymDoor(
+                name=d.name,
+                room_a=d.room_a,
+                room_b=d.room_b,
+                approach_a=f"{d.name}_a",
+                approach_b=f"{d.name}_b",
+                mid_wp=f"{d.name}_m",
+                axis=d.axis,
+                has_door=True,
+                locked=d.locked,
+                button_wp=d.button_wp,
+                button_heading=d.button_heading,
+                edges=d_edges,
+            )
+        )
+    floor_regions: list[SymFloorRegion] = [
+        SymFloorRegion(
+            name=fr.name,
+            room=fr.room,
+            surface=fr.surface,
+            waypoints=[w.name for w in layout.waypoints if fr.contains(w.x, w.y)],
+        )
+        for fr in layout.floor_regions
+    ]
     robot_loc = _nearest_waypoint(layout, layout.state.robot.x, layout.state.robot.y)
     heading = angle_to_heading(layout.state.robot.theta)
     goal: list[list[str]] = []
@@ -174,6 +295,8 @@ def layout_to_symbolic(
         edges=edges,
         no_turn=list(layout.no_turn),
         objects=objs,
+        doors=doors,
+        floor_regions=floor_regions,
         robot_loc=robot_loc,
         heading=heading,
         goal=goal,

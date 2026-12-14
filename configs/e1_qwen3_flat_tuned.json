@@ -1,0 +1,18 @@
+{
+  "name": "E1-Qwen3-Flat-Tuned",
+  "split": "test_id",
+  "n": 24,
+  "planner_mode": "flat",
+  "planners": [
+    "tuned_flat"
+  ],
+  "tuned_provider": "hf",
+  "model": "Qwen/Qwen3-4B-Instruct-2507",
+  "max_tokens": 1600,
+  "adapters": {
+    "tuned_flat": "runs/sft_qwen3_flat"
+  },
+  "robot_config": "configs/robot_default.json",
+  "output_dir": "results/e1_qwen3_flat_tuned",
+  "K": 1
+}

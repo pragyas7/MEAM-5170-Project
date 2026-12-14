@@ -7,7 +7,7 @@
   "lora_alpha": 32,
   "lora_dropout": 0.05,
   "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
-  "max_length": 1024,
+  "max_length": 2304,
   "batch_size": 2,
   "grad_accum": 4,
   "learning_rate": 0.0002,

@@ -1,0 +1,15 @@
+{
+  "name": "E1-Qwen3-Flat",
+  "split": "test_id",
+  "n": 24,
+  "planner_mode": "flat",
+  "planners": [
+    "llm"
+  ],
+  "llm_provider": "hf",
+  "model": "Qwen/Qwen3-4B-Instruct-2507",
+  "max_tokens": 1600,
+  "robot_config": "configs/robot_default.json",
+  "output_dir": "results/e1_qwen3_flat",
+  "K": 1
+}

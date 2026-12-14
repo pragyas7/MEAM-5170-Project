@@ -23,6 +23,7 @@ def main() -> None:
     ap.add_argument("--robot-config", default="configs/robot_default.json")
     ap.add_argument("--out", default="data/out/train_A.labeled.jsonl")
     ap.add_argument("--reveal-narrow", action="store_true")
+    ap.add_argument("--no-fewshot", action="store_true")
     ap.add_argument("--progress-every", type=int, default=20)
     args = ap.parse_args()
 
@@ -33,6 +34,7 @@ def main() -> None:
             args.n,
             args.out,
             robot=robot,
+            fewshot=not args.no_fewshot,
             progress_every=args.progress_every,
         )
     else:

@@ -21,7 +21,11 @@ class PDDLState:
     arm_at: str = "stowed"
     hand_open: bool = True
     holding: set[str] = field(default_factory=set)
+    gentle_carry: bool = False
     obj_at: dict[str, str] = field(default_factory=dict)
+    locked_doors: set[str] = field(default_factory=set)
+    closed_doors: set[str] = field(default_factory=set)
+    edge_closed: set[tuple[str, str]] = field(default_factory=set)
 
     def copy(self) -> "PDDLState":
         return PDDLState(
@@ -30,7 +34,11 @@ class PDDLState:
             arm_at=self.arm_at,
             hand_open=self.hand_open,
             holding=set(self.holding),
+            gentle_carry=self.gentle_carry,
             obj_at=dict(self.obj_at),
+            locked_doors=set(self.locked_doors),
+            closed_doors=set(self.closed_doors),
+            edge_closed=set(self.edge_closed),
         )
 
     def summary(self) -> str:
@@ -52,14 +60,43 @@ class ValidationResult:
 
 
 def initial_state(problem: SymbolicProblem) -> PDDLState:
+    locked_doors = {d.name for d in problem.doors if d.has_door and d.locked}
+    closed_doors = {d.name for d in problem.doors if d.has_door}
+    edge_closed: set[tuple[str, str]] = set()
+    for d in problem.doors:
+        if d.has_door:
+            for u, v in d.edges:
+                edge_closed.add((u, v))
     return PDDLState(
         robot_at=problem.robot_loc,
         facing=problem.heading,
         arm_at="stowed",
         hand_open=True,
         holding=set(),
+        gentle_carry=False,
         obj_at={o.name: o.loc for o in problem.objects},
+        locked_doors=locked_doors,
+        closed_doors=closed_doors,
+        edge_closed=edge_closed,
     )
+
+
+def _door_maps(problem: SymbolicProblem) -> tuple[set[str], set[tuple[str, str, str]], set[tuple[str, str, str]], dict[str, list[tuple[str, str]]]]:
+    doors: set[str] = set()
+    button_for: set[tuple[str, str, str]] = set()
+    door_approaches: set[tuple[str, str, str]] = set()
+    door_edges: dict[str, list[tuple[str, str]]] = {}
+    for d in problem.doors:
+        if not d.has_door:
+            continue
+        doors.add(d.name)
+        if d.button_wp and d.button_heading:
+            button_for.add((d.name, d.button_wp, d.button_heading))
+        ha = "east" if d.axis == "x" else "north"
+        door_approaches.add((d.name, d.approach_a, ha))
+        door_approaches.add((d.name, d.approach_b, OPPOSITE[ha]))
+        door_edges[d.name] = list(d.edges)
+    return doors, button_for, door_approaches, door_edges
 
 
 def _edge_set(problem: SymbolicProblem) -> set[tuple[str, str, str]]:
@@ -92,12 +129,16 @@ def step_action(
     locs: set[str],
     objs: set[str],
     no_turn: set[str],
+    door_info: tuple[set[str], set[tuple[str, str, str]], set[tuple[str, str, str]], dict[str, list[tuple[str, str]]]] | None = None,
 ) -> tuple[PDDLState | None, str | None]:
     """Apply one PDDL action. Returns `(next_state, error_message)`."""
     if not action:
         return None, "empty action"
     name, args = action[0], action[1:]
     nxt = state.copy()
+    if door_info is None:
+        door_info = _door_maps(problem)
+    doors, button_for, door_approaches, door_edges = door_info
 
     if name == "turn":
         if len(args) != 3:
@@ -126,6 +167,8 @@ def step_action(
             return None, f"precondition (facing {h}) failed (robot faces {state.facing})"
         if (a, b, h) not in edges:
             return None, f"precondition (edge {a} {b} {h}) failed (no such edge)"
+        if (a, b) in state.edge_closed:
+            return None, f"precondition (not (edge-closed {a} {b})) failed (door is closed)"
         nxt.robot_at = b
         for o in state.holding:
             nxt.obj_at[o] = b
@@ -143,6 +186,8 @@ def step_action(
             return None, f"precondition (opposite {h} {g}) failed"
         if (a, b, g) not in edges:
             return None, f"precondition (edge {a} {b} {g}) failed (no such edge)"
+        if (a, b) in state.edge_closed:
+            return None, f"precondition (not (edge-closed {a} {b})) failed (door is closed)"
         nxt.robot_at = b
         for o in state.holding:
             nxt.obj_at[o] = b
@@ -173,12 +218,13 @@ def step_action(
         if state.hand_open:
             return None, "precondition (hand-closed) failed (hand is already open)"
         nxt.hand_open = True
+        nxt.gentle_carry = False
         nxt.holding.clear()
         return nxt, None
 
-    if name == "grasp":
+    if name in ("grasp", "grasp-gentle"):
         if len(args) != 2:
-            return None, f"grasp expects 2 args, got {len(args)}"
+            return None, f"{name} expects 2 args, got {len(args)}"
         o, loc = args
         if o not in objs:
             return None, f"unknown object {o}"
@@ -192,11 +238,13 @@ def step_action(
             return None, f"precondition (arm-at extended-low) failed (arm is {state.arm_at})"
         nxt.holding.add(o)
         nxt.hand_open = False
+        if name == "grasp-gentle":
+            nxt.gentle_carry = True
         return nxt, None
 
-    if name == "push":
+    if name in ("push", "push-gentle"):
         if len(args) != 4:
-            return None, f"push expects 4 args, got {len(args)}"
+            return None, f"{name} expects 4 args, got {len(args)}"
         o, a, b, h = args
         if o not in objs:
             return None, f"unknown object {o}"
@@ -208,6 +256,8 @@ def step_action(
             return None, f"precondition (facing {h}) failed (robot faces {state.facing})"
         if (a, b, h) not in edges:
             return None, f"precondition (edge {a} {b} {h}) failed (no such edge)"
+        if (a, b) in state.edge_closed:
+            return None, f"precondition (not (edge-closed {a} {b})) failed (door is closed)"
         if state.arm_at != "extended-low":
             return None, f"precondition (arm-at extended-low) failed (arm is {state.arm_at})"
         if state.hand_open:
@@ -220,6 +270,52 @@ def step_action(
             nxt.obj_at[x] = b
         return nxt, None
 
+    if name == "press-button":
+        if len(args) != 3:
+            return None, f"press-button expects 3 args, got {len(args)}"
+        d, loc, h = args
+        if d not in doors:
+            return None, f"unknown door {d}"
+        if state.robot_at != loc:
+            return None, f"precondition (robot-at {loc}) failed (robot is at {state.robot_at})"
+        if state.facing != h:
+            return None, f"precondition (facing {h}) failed (robot faces {state.facing})"
+        if (d, loc, h) not in button_for:
+            return None, f"precondition (button-for {d} {loc} {h}) failed"
+        if d not in state.locked_doors:
+            return None, f"precondition (door-locked {d}) failed ({d} is already unlocked)"
+        if not state.hand_open:
+            return None, "precondition (hand-open) failed"
+        if state.arm_at != "stowed":
+            return None, f"precondition (arm-at stowed) failed (arm is {state.arm_at})"
+        nxt.locked_doors.discard(d)
+        return nxt, None
+
+    if name == "open-door":
+        if len(args) != 3:
+            return None, f"open-door expects 3 args, got {len(args)}"
+        d, loc, h = args
+        if d not in doors:
+            return None, f"unknown door {d}"
+        if state.robot_at != loc:
+            return None, f"precondition (robot-at {loc}) failed (robot is at {state.robot_at})"
+        if state.facing != h:
+            return None, f"precondition (facing {h}) failed (robot faces {state.facing})"
+        if (d, loc, h) not in door_approaches:
+            return None, f"precondition (door-approach {d} {loc} {h}) failed"
+        if d in state.locked_doors:
+            return None, f"precondition (not (door-locked {d})) failed ({d} is locked)"
+        if d not in state.closed_doors:
+            return None, f"precondition (door-closed {d}) failed ({d} is already open)"
+        if not state.hand_open:
+            return None, "precondition (hand-open) failed"
+        if state.arm_at != "stowed":
+            return None, f"precondition (arm-at stowed) failed (arm is {state.arm_at})"
+        nxt.closed_doors.discard(d)
+        for u, v in door_edges.get(d, []):
+            nxt.edge_closed.discard((u, v))
+        return nxt, None
+
     return None, f"unknown action {name!r}"
 
 
@@ -230,6 +326,7 @@ def validate_plan(problem: SymbolicProblem, plan: list[list[str]]) -> Validation
     locs = {w.name for w in problem.waypoints}
     objs = {o.name for o in problem.objects}
     no_turn = set(problem.no_turn)
+    door_info = _door_maps(problem)
     trace: list[tuple[list[str], PDDLState]] = []
 
     if not plan:
@@ -246,7 +343,7 @@ def validate_plan(problem: SymbolicProblem, plan: list[list[str]]) -> Validation
         )
 
     for idx, act in enumerate(plan):
-        nxt, err = step_action(problem, state, act, edges, locs, objs, no_turn)
+        nxt, err = step_action(problem, state, act, edges, locs, objs, no_turn, door_info)
         if err is not None or nxt is None:
             act_str = "(" + " ".join(act) + ")"
             return ValidationResult(

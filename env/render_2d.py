@@ -37,6 +37,24 @@ def render_layout_2d(
 
     for d in layout.doorways:
         ax.add_patch(patches.Rectangle((d.x, d.y), d.w, d.h, facecolor="#e7efe2", edgecolor="none", zorder=1))
+        if d.has_door:
+            if d.axis == "x":
+                mx = d.x + d.w / 2
+                ax.plot([mx, mx], [d.y, d.y + d.h], color="#8c4a27", linewidth=2.6, zorder=4)
+            else:
+                my = d.y + d.h / 2
+                ax.plot([d.x, d.x + d.w], [my, my], color="#8c4a27", linewidth=2.6, zorder=4)
+            if d.button_pose is not None:
+                ax.scatter([d.button_pose.x], [d.button_pose.y], s=28, marker="s", color="#d63031", zorder=5)
+
+    for fr in layout.floor_regions:
+        fc = "#bfe6f7" if fr.surface == "ice" else "#d9b99b"
+        ec = "#4aa3c7" if fr.surface == "ice" else "#9c6b43"
+        ax.add_patch(
+            patches.Rectangle(
+                (fr.x, fr.y), fr.w, fr.h, facecolor=fc, edgecolor=ec, linestyle=":", linewidth=1.1, alpha=0.65, zorder=1.5
+            )
+        )
 
     for a in layout.alcoves:
         ax.add_patch(patches.Rectangle((a.gap.x, a.gap.y), a.gap.w, a.gap.h, facecolor="#f4ebd9", edgecolor="none", zorder=1))

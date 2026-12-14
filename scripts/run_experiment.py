@@ -25,6 +25,7 @@ def main() -> None:
     ap.add_argument("--base-url", default=None, help="Override OpenAI-compatible base URL")
     ap.add_argument("--mode", choices=["hierarchical", "flat"], default=None, help="Override planner_mode")
     ap.add_argument("--K", type=int, default=None, help="Override max repair rounds")
+    ap.add_argument("--seed", type=int, default=None, help="Override split base seed")
     ap.add_argument("--max-tokens", type=int, default=None, help="Override max completion tokens")
     ap.add_argument("--output-dir", default=None, help="Override output directory")
     ap.add_argument("--compare", default=None, help="Path to E1 metrics.json to emit Q1 id_ood.png")
@@ -45,6 +46,8 @@ def main() -> None:
         spec["planner_mode"] = args.mode
     if args.K is not None:
         spec["K"] = args.K
+    if args.seed is not None:
+        spec["seed"] = args.seed
     if args.max_tokens is not None:
         spec["max_tokens"] = args.max_tokens
     if args.output_dir:

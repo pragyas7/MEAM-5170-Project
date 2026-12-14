@@ -9,6 +9,8 @@
 #   bash scripts/run_cuda_pipeline.sh --quick  # ~4 min smoke test (n=8, short training)
 set -euo pipefail
 
+export PYTHONUNBUFFERED=1
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
@@ -19,12 +21,14 @@ fi
 
 QUICK=0
 FORCE_DATA=0
+SKIP_SFT=0
 for arg in "$@"; do
   case "$arg" in
     --quick) QUICK=1 ;;
     --regen-data) FORCE_DATA=1 ;;
+    --skip-sft) SKIP_SFT=1 ;;
     -h|--help)
-      echo "Usage: bash scripts/run_cuda_pipeline.sh [--quick] [--regen-data]"
+      echo "Usage: bash scripts/run_cuda_pipeline.sh [--quick] [--regen-data] [--skip-sft]"
       exit 0
       ;;
     *)
@@ -77,14 +81,14 @@ if [ "$QUICK" -eq 1 ]; then
   OUT_SUFFIX="_quick"
   echo ">>> Running in --quick smoke-test mode <<<"
 else
-  N_TRAIN=260
-  SFT_A_STEPS=45
-  SFT_B_STEPS=60
-  DPO_STEPS=45
-  N_E1=64
-  N_E2=64
-  N_E3=48
-  N_FLAT=32
+  N_TRAIN="${N_TRAIN:-400}"
+  SFT_A_STEPS="${SFT_A_STEPS:-160}"
+  SFT_B_STEPS="${SFT_B_STEPS:-160}"
+  DPO_STEPS="${DPO_STEPS:-40}"
+  N_E1="${N_E1:-64}"
+  N_E2="${N_E2:-64}"
+  N_E3="${N_E3:-48}"
+  N_FLAT="${N_FLAT:-32}"
   OUT_SUFFIX=""
 fi
 
@@ -99,8 +103,12 @@ if [ "$FORCE_DATA" -eq 1 ] || [ ! -f data/out/train_B.sft.jsonl ] || [ ! -f data
 fi
 
 echo "=== 3. Stage-1 SFT: Config A (runs/sft_3060_A) & Config B (runs/sft_3060_B) ==="
-"$PYTHON" train/sft_qlora.py --config configs/sft_3060_A.json --max-steps "$SFT_A_STEPS"
-"$PYTHON" train/sft_qlora.py --config configs/sft_3060_B.json --max-steps "$SFT_B_STEPS"
+if [ "$SKIP_SFT" -eq 1 ]; then
+  echo ">>> Skipping Stage-1 SFT (--skip-sft); using existing runs/sft_3060_A and runs/sft_3060_B <<<"
+else
+  "$PYTHON" train/sft_qlora.py --config configs/sft_3060_A.json --max-steps "$SFT_A_STEPS"
+  "$PYTHON" train/sft_qlora.py --config configs/sft_3060_B.json --max-steps "$SFT_B_STEPS"
+fi
 
 echo "=== 4. Stage-2 DPO: Config A (runs/dpo_3060_A) & Config B (runs/dpo_3060_B) ==="
 "$PYTHON" train/dpo_qlora.py --config configs/dpo_3060_A.json --max-steps "$DPO_STEPS"

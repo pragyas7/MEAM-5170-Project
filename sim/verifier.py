@@ -63,14 +63,22 @@ class RolloutResult:
         if self.failed_step is not None and 0 <= self.failed_step < len(self.plan):
             act_str = " (" + " ".join(self.plan[self.failed_step]) + ")"
         hint = ""
-        if self.failure_reason in ("fragile_damage", "slip_drift", "push_force_exceeded"):
-            hint = "\nHint: switch from push to grasp (grasp-move / clear-blocker ... grasp)."
+        if self.failure_reason == "fragile_damage":
+            hint = "\nHint: fragile object exceeded force tolerance; switch to (gentle-grasp-move <box> <wp>) or (clear-blocker <box> <wp> gentle-grasp) (or gentle-push-move if very light)."
+        elif self.failure_reason == "slip_drift":
+            hint = "\nHint: object slid past target on low-friction ice or slippery surface; switch to (gentle-push-move <box> <wp>) or (grasp-move <box> <wp>)."
+        elif self.failure_reason == "push_force_exceeded":
+            hint = "\nHint: push stalled (high-friction carpet or heavy mass); switch from push to grasp ((grasp-move ...) or (gentle-grasp-move ...) if fragile, or (clear-blocker ... grasp))."
+        elif self.failure_reason == "door_locked":
+            hint = "\nHint: door is locked; run (unlock-door <door>) to press its button, then (open-door <door>) before crossing."
+        elif self.failure_reason == "door_closed":
+            hint = "\nHint: unlocked door is closed; run (open-door <door>) to push it open before driving or carrying through it."
         elif self.failure_reason == "grasp_too_heavy":
-            hint = "\nHint: box exceeds gripper payload limit; switch from grasp to push (push-move / clear-blocker ... push)."
+            hint = "\nHint: box exceeds gripper payload limit; switch from grasp to push ((push-move ...) or (gentle-push-move ...) on ice, or (clear-blocker ... push))."
         elif self.failure_reason == "box_collision":
-            hint = "\nHint: clear the blocking box to an off-path parking spot first."
+            hint = "\nHint: clear the blocking box to an off-path leaf parking spot first using (clear-blocker <box> <spot> <mode>)."
         elif self.failure_reason in ("wall_collision", "doorway_collision", "arm_collision"):
-            hint = "\nHint: try switching grasp <-> push or choosing a different off-path parking spot."
+            hint = "\nHint: geometry collision occurred; try switching grasp <-> push, using gentle mode, or choosing a different off-path parking spot."
         elif self.failure_reason == "goal_not_reached":
             hint = "\nHint: one or more goal atoms were left unsatisfied. Output a skill for EVERY box and robot goal listed in Goal."
         return (
@@ -173,9 +181,17 @@ def verify_plan_mujoco(
                 next_is_release = (idx + 1 < len(plan)) and (plan[idx + 1][0] == "open-hand")
                 out = ctrl.exec_drive(args[0], args[1], args[2], args[3], backward=True, place_box_at_target=next_is_release)
             elif name == "grasp":
-                out = ctrl.exec_grasp(args[0], args[1])
+                out = ctrl.exec_grasp(args[0], args[1], gentle=False)
+            elif name == "grasp-gentle":
+                out = ctrl.exec_grasp(args[0], args[1], gentle=True)
             elif name == "push":
-                out = ctrl.exec_push(args[0], args[1], args[2], args[3])
+                out = ctrl.exec_push(args[0], args[1], args[2], args[3], gentle=False)
+            elif name == "push-gentle":
+                out = ctrl.exec_push(args[0], args[1], args[2], args[3], gentle=True)
+            elif name == "press-button":
+                out = ctrl.exec_press_button(args[0], args[1], args[2])
+            elif name == "open-door":
+                out = ctrl.exec_open_door(args[0], args[1], args[2])
             else:
                 out = None
 

@@ -3,6 +3,7 @@
   "split": "test_id",
   "n": 48,
   "planner_mode": "hierarchical",
+  "tuned_fewshot": true,
   "planners": [
     "naive",
     "oracle",
@@ -15,7 +16,7 @@
   "llm_provider": "mlx",
   "tuned_provider": "mlx",
   "model": "mlx-community/Qwen2.5-3B-Instruct-4bit",
-  "max_tokens": 260,
+  "max_tokens": 512,
   "adapters": {
     "tuned_A": "runs/mlx_sft_A",
     "tuned_B": "runs/mlx_sft_B"

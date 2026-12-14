@@ -8,7 +8,7 @@
   "grad_accum": 4,
   "iters": 60,
   "learning_rate": 0.0001,
-  "max_length": 1536,
+  "max_length": 2304,
   "steps_per_report": 15,
   "steps_per_eval": 30,
   "save_every": 30,
