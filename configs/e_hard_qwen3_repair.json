@@ -1,0 +1,34 @@
+{
+  "name": "EHard-Qwen3-Repair",
+  "split": "test_hard",
+  "n": 24,
+  "planner_mode": "hierarchical",
+  "tuned_fewshot": true,
+  "planners": [
+    "naive",
+    "oracle",
+    "llm",
+    "llm_repair",
+    "tuned_A",
+    "tuned_A_repair",
+    "tuned_dpo",
+    "tuned_dpo_repair",
+    "tuned_dpo_B",
+    "tuned_dpo_B_repair"
+  ],
+  "llm_provider": "hf",
+  "tuned_provider": "hf",
+  "model": "Qwen/Qwen3-4B-Instruct-2507",
+  "max_tokens": 1024,
+  "adapters": {
+    "tuned_A": "runs/sft_qwen3_A",
+    "tuned_dpo": "runs/dpo_qwen3_A",
+    "tuned_dpo_B": "runs/dpo_qwen3_B"
+  },
+  "robot_configs": {
+    "A": "configs/robot_default.json",
+    "B": "configs/robot_tight.json"
+  },
+  "output_dir": "results/e_hard_qwen3_repair",
+  "K": 3
+}
